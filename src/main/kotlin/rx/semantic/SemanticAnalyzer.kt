@@ -5,7 +5,12 @@ import rx.ast.CrateNode
 /**
  * 语义分析（2.5）总入口。
  *
- * 只负责"按固定顺序调用各阶段"；每个阶段一个文件：
+ * 职责分两层：
+ * 1. 按固定顺序调用检查阶段（和以前一样，fail-fast）；
+ * 2. 在检查过程中把语义产物写进 [ModelBuilder]，最后构造只读的 [SemanticModel]，
+ *    作为 IR 阶段的唯一输入契约。
+ *
+ * 每个检查阶段一个文件：
  *
  * | # | 文件               | 职责                                                  |
  * |---|--------------------|-------------------------------------------------------|
@@ -16,19 +21,25 @@ import rx.ast.CrateNode
  * | 4 | [ConstEval]        | 常量求值：const 初值 / 数组长度 / repeat 长度 + 环检测  |
  * | 5 | [StructResolver]   | 结构体字段类型（`Vec<Self>` 也在这里解析）              |
  * | 6 | [FunctionResolver] | 函数/方法签名类型                                       |
- * | 7 | （TODO）           | 全局约束：递归布局有限大小、derive 能力                  |
- * | 8 | [BodyChecker]      | 函数体名字解析（类型检查后续接入）                      |
+ * | 7 | [GlobalConstraints]| 全局约束：递归布局有限大小、derive 能力                  |
+ * | 8 | [BodyChecker]      | 函数体名字解析 + 表达式检查                             |
  *
  * 阶段顺序是硬约束：2 必须在 4/5/6/8 之前（关联项在那里登记），
  * 5/6 必须在 8 之前（body 检查要用字段表和签名）。
  *
- * 约定：fail-fast——第一个语义错误立即抛 [SemanticError]，CLI 捕获后 exit 1。
+ * Phase 0 的 model 只包含声明摘要（struct/function/constant）；
+ * 名字绑定、类型缓存、局部槽位、布局等侧表由后续 Phase 逐步填充。
+ *
+ * 约定：fail-fast——第一个语义错误立即抛 [SemanticError]，CLI 捕获后 exit 1；
+ * 因此只有 accepted program 才需要（也才会）返回完整的 model。
  */
 class SemanticAnalyzer {
 
-    private val ctx = SemanticContext()
+    fun analyze(crate: CrateNode): SemanticModel {
+        // 一次分析一个 builder；所有阶段共享同一个写入入口。
+        val builder = ModelBuilder()
+        val ctx = SemanticContext(builder)
 
-    fun analyze(crate: CrateNode) {
         Builtins.install(ctx.globals)                  // 0 内建环境
 
         CrateIndex(ctx).collect(crate.items)           // 1 声明收集
@@ -39,5 +50,8 @@ class SemanticAnalyzer {
         FunctionResolver(ctx).resolve(crate.items)     // 6 函数签名
         GlobalConstraints(ctx).check(crate.items)      // 7 全局约束（递归布局 / derive 能力）
         BodyChecker(ctx).check(crate.items)            // 8 函数体
+
+        // 所有检查通过后，把语义产物整理成只读 model；IR 从这里开始接手。
+        return builder.build(crate, ctx.globals, ctx.constEval)
     }
 }

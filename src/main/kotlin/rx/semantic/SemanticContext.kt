@@ -7,12 +7,15 @@ import rx.ast.*
  *
  * 这里只放"多个阶段都要用"的东西：
  * - [globals]：全局作用域（阶段 1 收集，阶段 2 挂关联项，之后只读）；
+ * - [model]：语义产物的写入入口；各阶段通过 `recordXxx` 把结果保存到侧表，
+ *   分析结束后由 [SemanticAnalyzer] 构造成只读的 [SemanticModel]；
  * - [currentSelfType]：当前 `Self` 指向的 struct（阶段 5/6/8 用 save/restore 维护）；
  * - [currentScope] / [currentHasSelfParam]：函数体检查的局部状态（阶段 8）；
  * - [constEval]：常量求值器（阶段 4 调用；阶段 5/8 求长度时也会用到）；
  * - [resolveType]：`TypeRefNode` → 内部 `Type` 的唯一入口（阶段 2/5/6/8 共用）。
  */
 class SemanticContext(
+    val model: ModelBuilder,
     val globals: Scope = Scope(null),
 ) {
     var currentSelfType: StructSymbol? = null

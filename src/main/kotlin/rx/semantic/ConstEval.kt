@@ -12,21 +12,6 @@ class ConstEval(
     private val globals: Scope,
     private val resolveType: (TypeRefNode) -> Type,
 ) {
-    sealed interface ConstValue {
-        val type: Type
-
-        data class IntValue(
-            override val type: IntegerType,
-            val value: Long,
-        ) : ConstValue
-
-        data class BoolValue(
-            val value: Boolean,
-        ) : ConstValue {
-            override val type: Type get() = BoolType
-        }
-    }
-
     private enum class State { IN_PROGRESS, DONE }
 
     private val states = HashMap<ConstantSymbol, State>()
@@ -71,6 +56,14 @@ class ConstEval(
         }
         return (v as ConstValue.IntValue).value
     }
+
+    /**
+     * 已求值的常量值；未求值（或不是常量）时返回 null。
+     *
+     * `SemanticModel` 构建声明摘要时用它填 `ConstantInfo.value`，
+     * 这样 IR 不需要重新跑一遍常量求值。
+     */
+    fun evaluatedValue(symbol: ConstantSymbol): ConstValue? = values[symbol]
 
     // ------------------------------------------------------------------
     // 核心

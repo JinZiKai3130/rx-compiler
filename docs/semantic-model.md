@@ -1,0 +1,977 @@
+# SemanticModel 与侧表设计（IR 前准备）
+
+> 状态：设计稿，2026-11-18。
+> 目标：把 2.5 语义阶段的“检查结果”变成 IR 可以稳定消费的产物。
+> 非目标：本文档不实现 IR、不改文法、不改现有检查的接受/拒绝行为；只规划语义产物的保存方式。
+
+---
+
+## 0. 为什么需要这个文档
+
+当前语义阶段（`src/main/kotlin/rx/semantic/`）已经能通过官方 semantic 语料，也能让全部 60 个 codegen 程序通过语义检查。但它目前是一个**校验器**，不是一个**生产者**：
+
+- `SemanticAnalyzer.analyze(crate)` 返回 `Unit`；
+- `SemanticContext` 是 `private`，分析结束后被丢弃；
+- `Scope`、`LocalSymbol`、`FunctionSymbol`、`ConstEval` 的求值结果、循环上下文等全部是临时的；
+- AST 节点上只有 `ExprNode.type` / `diverges` 两个槽位，名字解析、字段下标、调用目标等都没有保存。
+
+IR 需要的不是“再查一遍”，而是“每个节点都能 O(1) 查到类型、符号、槽位、布局和控制流目标”。因此先引入一个 **SemanticModel**，用侧表（side table）保存语义产物。
+
+---
+
+## 1. 总体设计
+
+```
+             CrateNode（纯语法 AST）
+                    │
+                    ▼
+            SemanticAnalyzer
+              ├─ 现有检查（保持 fail-fast）
+              └─ 填充 ModelBuilder 的侧表
+                    │
+                    ▼
+             SemanticModel（只读视图）
+                    │
+                    ▼
+               IRBuilder
+                    │
+                    ▼
+              LLVM .ll
+```
+
+### 1.1 设计原则
+
+1. **AST 保持纯语法**：不往 `rx.ast` 的节点上新增 `Symbol` 字段，避免 `rx.ast` 反向依赖 `rx.semantic`。
+2. **侧表 key 用节点身份**：所有新产物放在 `SemanticModel` 内部的 `IdentityHashMap` 中，key 是 AST 节点对象本身（AST 节点没有重写 `equals`，用 `IdentityHashMap` 明确表达“同一个节点”）。
+3. **单一事实来源**：
+   - 已有的 `ExprNode.type` / `ExprNode.diverges` **继续作为表达式类型/发散性的权威来源**，不在侧表里重复保存（`Type` 本来就在 `rx.ast`，不产生包依赖）。
+   - 其余新产物（符号绑定、槽位、布局、控制流、place、coercion 等）全部进侧表。
+4. **只增不改**：模型填充不能改变现有检查的接受/拒绝结果。每完成一个阶段都跑全量回归；语义规则修正单独作为后续阶段。
+5. **fail-fast**：语义错误发生时直接抛 `SemanticError`，不返回不完整的 model。只有 accepted program 才要求 model 完整。
+6. **确定性**：声明顺序、字段顺序、局部变量顺序、槽位编号必须稳定，保证 IR 输出可复现。
+7. **builder 内部可变，model 对外只读**：`ModelBuilder` 只在语义阶段使用；`SemanticModel` 暴露 `Map` 只读视图和查询方法。
+
+### 1.2 不做的事
+
+- 不在 AST 上做结构性重写/desugar（`&&`/`||` 短路、复合赋值拆解、方法调用转函数调用等留给 IR）。
+- 不让 IR 重新做名字解析。
+- 不把 `Scope` 树原样暴露给 IR；IR 通过绑定和 `FunctionInfo.locals` 工作。
+
+---
+
+## 2. 数据模型
+
+### 2.1 顶层 `SemanticModel`
+
+```kotlin
+class SemanticModel internal constructor(
+    val globals: Scope,
+    val structs: List<StructInfo>,
+    val functions: List<FunctionInfo>,
+    val constants: List<ConstantInfo>,
+    val entry: FunctionInfo,
+    internal val tables: Tables,
+) {
+    fun typeOf(expr: ExprNode): Type =
+        expr.type ?: error("missing type for ${expr::class.simpleName}")
+
+    fun typeRef(ref: TypeRefNode): Type =
+        tables.typeRefs[ref] ?: error("missing resolved type for $ref")
+
+    fun bindingOf(path: PathExprNode): PathBinding = ...
+    fun callTargetOf(call: CallExprNode): CallTarget = ...
+    fun methodTargetOf(call: MethodCallExprNode): MethodTarget = ...
+    fun fieldOf(field: FieldExprNode): FieldAccess = ...
+    fun structOf(lit: StructLitNode): StructSymbol = ...
+    fun localOf(let: LetNode): LocalSymbol = ...
+    fun loopOf(node: ExprNode): LoopInfo = ...
+    fun breakTargetOf(node: BreakExprNode): LoopInfo = ...
+    fun continueTargetOf(node: ContinueExprNode): LoopInfo = ...
+    fun placeOf(expr: ExprNode): PlaceInfo? = tables.places[expr]
+    fun adjustmentOf(expr: ExprNode): TypeAdjustment? = tables.adjustments[expr]
+    fun diverges(stmt: StmtNode): Boolean = tables.stmtDiverges[stmt] ?: false
+    fun constValue(symbol: ConstantSymbol): ConstValue = ...
+    fun derivedOf(owner: StructSymbol, trait: Derive): DerivedMethodInfo? = ...
+    fun functionOf(node: FnNode): FunctionInfo = ...
+    fun structInfoOf(symbol: StructSymbol): StructInfo = ...
+}
+```
+
+### 2.2 子信息
+
+```kotlin
+class StructInfo(
+    val symbol: StructSymbol,
+    val layout: StructLayout,
+    val fieldIndex: Map<String, Int>,
+)
+
+class FunctionInfo(
+    val symbol: FunctionSymbol,
+    val node: FnNode,
+    val owner: StructSymbol?,          // null = 顶层函数
+    val mangledName: String,
+    val signature: FunctionSignature,
+    val params: List<LocalSymbol>,     // 不含 self
+    val selfLocal: LocalSymbol?,       // 方法才有
+    val locals: List<LocalSymbol>,     // params + self + 所有 let，按声明顺序
+)
+
+class ConstantInfo(
+    val symbol: ConstantSymbol,
+    val declaredType: Type,
+    val value: ConstValue,
+)
+```
+
+### 2.3 侧表一览
+
+`Tables` 内部全部用 `java.util.IdentityHashMap`：
+
+| 表 | key | value | 填充者 |
+|---|---|---|---|
+| `typeRefs` | `TypeRefNode` | `Type` | `SemanticContext.resolveType` |
+| `pathBindings` | `PathExprNode` | `PathBinding` | `ExprChecker` |
+| `callTargets` | `CallExprNode` | `CallTarget` | `ExprChecker` |
+| `methodTargets` | `MethodCallExprNode` | `MethodTarget` | `ExprChecker` |
+| `fieldAccesses` | `FieldExprNode` | `FieldAccess` | `ExprChecker` |
+| `structLiterals` | `StructLitNode` | `StructSymbol` | `ExprChecker` |
+| `letBindings` | `LetNode` | `LocalSymbol` | `BodyChecker` |
+| `stmtDiverges` | `StmtNode` | `Boolean` | `BodyChecker` |
+| `adjustments` | `ExprNode` | `TypeAdjustment` | `ExprChecker` |
+| `loopInfos` | `LoopExprNode` / `WhileExprNode` | `LoopInfo` | `ExprChecker` |
+| `breakTargets` | `BreakExprNode` | `LoopInfo` | `ExprChecker` |
+| `continueTargets` | `ContinueExprNode` | `LoopInfo` | `ExprChecker` |
+| `places` | `ExprNode` | `PlaceInfo` | `ExprChecker.checkPlace` |
+| `derivedMethods` | `(StructSymbol, Derive)` | `DerivedMethodInfo` | `GlobalConstraints` |
+| `constValues` | `ConstantSymbol` | `ConstValue` | `ConstEval` |
+
+模型对外只暴露 `Map` 只读接口或查询方法；`ModelBuilder` 内部保留可变表。
+
+---
+
+## 3. 侧表细节
+
+### 3.1 类型与 `TypeRefNode`
+
+#### 3.1.1 表达式类型
+
+- `ExprNode.type` 是权威类型槽位，必须满足：
+  - 产生值的表达式：非 `null`、非 `UnknownType`；
+  - 作为调用被调者的 `PathExprNode`：不要求值类型（它不是值位置，见 3.2.6）。
+- `ExprNode.diverges` 已有，保留。
+- `BlockExprNode` 的 `type` 由 `ExprChecker.check` 写入；函数体块由 `BodyChecker.checkFunctionBody` 直接调用 `checkBlock`，需要补写 `node.body.type`。
+- `StmtNode` 没有类型字段，用 `stmtDiverges` 侧表记录“这条语句之后是否不可达”。
+
+#### 3.1.2 `TypeRefNode → Type`
+
+`SemanticContext.resolveType(ref)` 是唯一入口，在返回前写入 `typeRefs[ref] = type`：
+
+```kotlin
+fun resolveType(ref: TypeRefNode): Type {
+    val type = when (ref) { ... }
+    model.recordTypeRef(ref, type)   // 二次解析必须得到相同 Type，否则 assert
+    return type
+}
+```
+
+注意：
+
+- `resolveType` 依赖 `currentSelfType`；同一个 `TypeRefNode` 只属于一个声明/表达式位置，解析上下文固定。二次解析结果不同说明阶段状态有 bug，直接 assert。
+- `CastExprNode.targetType`、`LetNode.declaredType`、`FnParam.type`、`FnNode.returnType`、`StructField.type`、`ArrayTypeNode.length` 都会经过这里。
+- 数组长度由 `ConstEval.requireUsize` 求值，最终长度已经存进 `ArrayType.length`；IR 不需要重新求值。
+
+#### 3.1.3 coercion / adjustment
+
+只保存“节点自己的类型”不够。以下位置需要记录“从源类型到使用点目标类型”的调整：
+
+- `let` 初始化器；
+- 普通赋值 RHS、复合赋值 RHS；
+- 函数/方法/构造器实参；
+- 结构体字段值；
+- 数组字面量元素；
+- 块尾表达式；
+- `return` 值；
+- `break` 值；
+- `if` 分支、`loop` 的多个 `break` 的 LUB 结果。
+
+数据：
+
+```kotlin
+data class TypeAdjustment(
+    val from: Type,
+    val to: Type,
+    val steps: List<AdjustmentStep>,   // 空 = identity
+)
+
+enum class AdjustmentStep {
+    KEEP,                 // 同型
+    MUT_REF_TO_SHARED,    // &mut T -> &T
+    DEREF_REF,            // &T / &mut T -> T
+    DEREF_BOX,            // Box<T> -> T
+    REBORROW_MUT,         // &mut T -> &mut T 的重借用
+}
+```
+
+说明：
+
+- `from == NeverType` 时 `steps` 为空（该路径不产生值）。
+- 当前 `Coercion.assignable` / `join` 只判断“能不能”，不产出调整步骤；实现时增加 `planAdjustment(from, to): List<AdjustmentStep>?`，复用同样的规则。
+- 实现顺序建议：先只记录 `&mut T → &T`、`&Box<T> → &T` 这类会影响 IR 生成（需要解引用/取地址）的调整；identity 可以省略。
+
+### 3.2 名字绑定
+
+#### 3.2.1 `PathBinding`
+
+```kotlin
+sealed interface PathBinding {
+    data class LocalValue(val symbol: LocalSymbol) : PathBinding
+    data class GlobalConstant(val symbol: ConstantSymbol) : PathBinding
+    data class GlobalFunction(val symbol: FunctionSymbol) : PathBinding
+    data class BuiltinFunction(val symbol: BuiltinFunctionSymbol) : PathBinding
+    data class AssociatedValue(val owner: StructSymbol, val symbol: Symbol) : PathBinding
+    data class BuiltinContainer(val kind: BuiltinTypeKind, val element: Type?, val item: String) : PathBinding
+}
+```
+
+填充点：
+
+- `ExprChecker.checkSingleSegmentValuePath`：局部变量/常量/函数/内建函数。
+- `ExprChecker.checkMultiSegmentPath`：`Self::N`、`S::N`、`S::f`（作为值）。
+- `ExprChecker.resolveCallTarget`：调用路径也要填 `pathBindings[callee]`。
+- `ExprChecker.resolvePathOwner` 只负责第一段和泛型实参校验，不单独产生绑定。
+
+#### 3.2.2 `CallTarget`
+
+```kotlin
+sealed interface CallTarget {
+    data class UserFunction(val symbol: FunctionSymbol, val signature: FunctionSignature) : CallTarget
+    data class BuiltinFunction(val symbol: BuiltinFunctionSymbol) : CallTarget
+    data class AssociatedFunction(
+        val owner: StructSymbol,
+        val symbol: FunctionSymbol,
+        val signature: FunctionSignature,
+        val explicitSelf: Boolean,       // S::method(&s, ...) 的 UFCS 形式
+    ) : CallTarget
+    data class BuiltinContainer(
+        val containerType: Type,         // Box<T> / Vec<T>
+        val method: String,              // new / ...
+        val signature: FunctionSignature,
+        val explicitSelf: Boolean,
+    ) : CallTarget
+    data class DerivedClone(val owner: StructSymbol, val signature: FunctionSignature) : CallTarget
+}
+```
+
+填充点：`ExprChecker.checkCallExpr` / `resolveCallTarget`。
+
+#### 3.2.3 `MethodTarget` 与 receiver 调整
+
+方法查找会沿 `&`、`&mut`、`Box` 解引用，并在每个类型后插入 `&T` / `&mut T` 候选。IR 需要知道最终怎么把 receiver 交给方法：
+
+```kotlin
+sealed interface MethodTarget {
+    data class Inherent(
+        val owner: StructSymbol,
+        val symbol: FunctionSymbol,
+        val signature: FunctionSignature,
+        val adjustment: ReceiverAdjustment,
+    ) : MethodTarget
+
+    data class DerivedClone(
+        val owner: StructSymbol,
+        val signature: FunctionSignature,
+        val adjustment: ReceiverAdjustment,
+    ) : MethodTarget
+
+    data class Builtin(
+        val containerType: Type,
+        val method: String,
+        val signature: FunctionSignature,
+        val adjustment: ReceiverAdjustment,
+    ) : MethodTarget
+
+    data class ArrayLen(
+        val adjustment: ReceiverAdjustment,
+    ) : MethodTarget
+}
+
+data class ReceiverAdjustment(
+    val sourceType: Type,
+    val targetSelfType: Type,
+    val steps: List<ReceiverStep>,
+)
+
+enum class ReceiverStep {
+    DEREF_REF,        // &T -> T 或 &mut T -> T
+    DEREF_BOX,        // Box<T> -> T
+    BORROW_SHARED,    // T -> &T
+    BORROW_MUT,       // T -> &mut T
+    REBORROW_MUT,     // &mut T -> &mut T
+}
+```
+
+例子：
+
+- `c.value()`，`value(&self)`：`BORROW_SHARED`；
+- `c.add(1)`，`add(&mut self)`：`BORROW_MUT`；
+- `b.add(1)`，`b: Box<Counter>`：`DEREF_BOX, BORROW_MUT`；
+- `r.add(2)`，`r: &mut Box<Counter>`：`DEREF_REF, DEREF_BOX, BORROW_MUT`；
+- `d.owned()`，`owned(self)`：按值接收，steps 为空或 `KEEP`。
+
+#### 3.2.4 `FieldAccess`
+
+```kotlin
+data class FieldAccess(
+    val owner: StructSymbol,
+    val index: Int,
+    val type: Type,
+)
+```
+
+`index` 来自 `StructSymbol.fields` 的声明顺序；offset 通过 `StructInfo.layout.fields[index]` 获取。IR 不再按字段名查表。
+
+#### 3.2.5 结构体字面量
+
+```kotlin
+// tables.structLiterals: Map<StructLitNode, StructSymbol>
+```
+
+`StructLitNode.path` 只有名字列表，`Self` 的上下文在语义结束后丢失；必须保存解析后的 `StructSymbol`。字段值本身按源码顺序保存在 `StructLitNode.fields`，布局顺序由 `StructInfo.layout` 决定。
+
+#### 3.2.6 `LetNode → LocalSymbol`
+
+`BodyChecker` 在检查 `let` 时创建/登记 `LocalSymbol`，并写入 `letBindings[letNode] = symbol`。`PathExprNode` 作为值使用时通过 `pathBindings` 指向同一个 `LocalSymbol`。
+
+#### 3.2.7 调用被调者的类型
+
+`PathExprNode` 作为 `CallExprNode.callee` 时不是值位置：
+
+- 不要求 `callee.type` 是具体值类型；
+- 它的语义由 `callTargets[call]` + `pathBindings[callee]` 表达；
+- `ModelVerifier` 对“被调者 Path”豁免“必须是具体值类型”的检查。
+
+如果同一个 `PathExprNode` 不是被调者（例如 `let x = S::N;`），则必须是具体值类型。
+
+#### 3.2.8 名称 mangling
+
+建议在 `FunctionInfo` 创建时确定：
+
+- 顶层函数：`rx$<name>`；
+- 方法：`rx$<Struct>$<method>`；
+- 内建/运行时：`rx$builtin$<...>`；
+- 用户 `main`：`rx$main`；
+- 导出入口：`main`（C ABI 包装，返回 `i32`）。
+
+`$` 在 LLVM 标识符中可用；若担心转义，也可用 `.`。规则集中在一个 `Mangler` 对象里，IR 不自己拼名字。
+
+### 3.3 局部变量、身份与槽位
+
+#### 3.3.1 `LocalSymbol` 扩展
+
+```kotlin
+class LocalSymbol(
+    val id: Int,                 // 函数内唯一，递增
+    override val name: String,
+    val mutable: Boolean,
+    val type: Type,
+    val span: Span?,
+    val owner: FunctionSymbol?,  // 参数/局部都属于某个函数
+    var slot: Int = -1,          // SlotAllocator 分配
+) : Symbol
+```
+
+- `id` 用于区分 shadowing 的同名变量；
+- `slot` 只表示“函数内第几个局部”，具体栈偏移由 IR 根据 `Layout` 计算；
+- `self` 也是 `LocalSymbol`，类型为 `S` / `&S` / `&mut S`；
+- 参数按源码顺序、`self` 在参数之前或之后要固定一种顺序（建议 `self` 最先），保证槽位稳定。
+
+#### 3.3.2 `FunctionInfo`
+
+- `params`：不含 `self` 的参数；
+- `selfLocal`：方法才有；
+- `locals`：`self` + 参数 + 所有 `let`，按声明顺序；
+- `slot` 分配顺序与 `locals` 一致，参数/`self` 先分配，`let` 后分配；
+- shadowing 产生新的 `LocalSymbol` 和新 `slot`，旧变量仍可通过 `pathBindings` 找到。
+
+#### 3.3.3 作用域
+
+`Scope` 仍是语义阶段的内部结构；IR 不需要作用域树。需要保留的是：
+
+- 全局名字 → `StructSymbol` / `FunctionSymbol` / `ConstantSymbol`；
+- 每个 `PathExprNode` → 具体符号；
+- 每个 `let` → `LocalSymbol`；
+- 每个函数 → `FunctionInfo.locals`。
+
+### 3.4 常量
+
+- 把 `ConstEval.ConstValue` 提升为顶层 `ConstValue`（或在 `ConstEval` 中公开只读访问器）。
+- `ConstEval` 在 `force` 成功后写入 `constValues[symbol] = value`。
+- `ConstantInfo` 保存 `declaredType` 和 `value`。
+- `ConstantSymbol` 仍然只负责名字/owner；值放在侧表，避免符号类承担求值状态。
+- 数组长度/repeat 长度：
+  - `ArrayType.length` 已经保存最终长度；
+  - `repeat` 的长度类型也在 `ArrayType` 中；
+  - 如需调试，可额外记录 `constExprValues: Map<ExprNode, ConstValue>`（可选）。
+
+### 3.5 布局与 ABI
+
+#### 3.5.1 `StructLayout`
+
+```kotlin
+class StructLayout(
+    val size: Int,
+    val align: Int,
+    val fields: List<FieldLayout>,
+)
+
+class FieldLayout(
+    val name: String,
+    val type: Type,
+    val index: Int,
+    val offset: Int,
+)
+```
+
+建议布局约定（非规范强制，IR 前敲定）：
+
+- `i32/u32/isize/usize/bool/&T/&mut T/Box<T>`：4 字节，align 4；
+- `()`：0 字节，align 1（测试排除零尺寸数据）；
+- `[T; N]`：`size(T) * N`，align = align(T)；
+- struct：字段按声明顺序依次对齐，整体 size 向上取整到 align；
+- `Vec<T>`：4 字节句柄（见 3.5.2）；
+- `Box<T>`：4 字节指针。
+
+> 说明：规范没有要求具体 size/alignment；测试只关心值的语义（例如相等忽略 padding），所以这里可以选择最简单的约定。
+
+#### 3.5.2 `Box` / `Vec` 表示（建议）
+
+- `Box<T>`：`ptr`，指向一块 `size(T)` 的堆内存；`Box::new` 调 `malloc`，把值写进去。
+- `Vec<T>`：`ptr`，指向堆上的 header `{ data: ptr, len: i32, cap: i32 }`。
+  - `Vec::new()` 分配 header，`data = null, len = 0, cap = 0`；
+  - `push` 在 `len == cap` 时扩容（例如 `max(4, cap * 2)`），`malloc` 新 data，bit-copy 旧 data，旧 data 可泄漏；
+  - `remove` 返回元素，后续元素前移；
+  - `len` / `is_empty` 读 header；
+  - 索引通过 `data + index * size(T)`。
+- 规范允许堆泄漏，不要求 free/drop；因此 IR 不需要生成析构代码。
+
+这样 `Box<T>` 和 `Vec<T>` 都是 4 字节句柄，布局最简单。最终以 IR 设计为准。
+
+#### 3.5.3 函数 ABI（建议）
+
+- 所有用户函数都是内部函数，可以自定义调用约定；
+- 标量/引用/`Box`/`Vec` 句柄按值传递（`i32`）；
+- struct/array 按值传递时，调用者在自己的栈帧里复制一份，传指针给被调者；返回聚合时用 `sret` 指针；
+- `&self` / `&mut self` 传指针；
+- `self` 按值传时，调用者在栈上复制后传指针（或按 IR 约定）；
+- 导出入口固定为 C ABI：
+  ```llvm
+  define i32 @main() {
+    call void @rx$main()
+    ret i32 0
+  }
+  ```
+- `print_i32` / `println_i32` / `get_i32` 直接调用 REIMU 提供的 `printf` / `scanf`（参考 `crates/rx/src/core.rs`），不依赖 `runtime.s`；
+- 分配调用 REIMU 的 `malloc`。
+
+#### 3.5.4 布局阶段
+
+新增 `LayoutPass`（放在 `StructResolver` 之后）：
+
+1. 计算每个 struct 的 `size/align/offset`；
+2. 写入 `StructInfo`；
+3. 保留 `GlobalConstraints` 的“递归布局无限大”检查（或复用其 DFS）。
+
+`GlobalConstraints` 目前只做环检测，不计算布局；布局独立成 pass，职责更清晰。
+
+### 3.6 控制流
+
+```kotlin
+data class LoopInfo(
+    val id: Int,                    // 函数内唯一
+    val kind: LoopKind,             // LOOP / WHILE
+    val node: ExprNode,             // LoopExprNode / WhileExprNode
+    val resultType: Type?,          // loop 的结果类型；while 为 Unit
+    var resultSlot: Int = -1,       // IR 分配
+) {
+    val breaks: MutableList<BreakInfo> = mutableListOf()
+}
+
+data class BreakInfo(
+    val node: BreakExprNode,
+    val valueType: Type,            // 裸 break 为 UnitType
+    val diverges: Boolean,
+)
+```
+
+- `loopInfos[loopNode] = info`；
+- `breakTargets[breakNode] = info`；
+- `continueTargets[continueNode] = info`；
+- `return` 不需要单独侧表：`FunctionInfo` 提供返回类型；IR 维护当前函数的返回标签；
+- `stmtDiverges[stmt]` 由 `BodyChecker` 写入，IR 用来停止发射不可达指令；
+- `ExprNode.diverges` 已有，IR 直接读。
+
+### 3.7 place 与求值顺序
+
+#### 3.7.1 `PlaceInfo`
+
+```kotlin
+class PlaceInfo(
+    val root: PlaceRoot,
+    val projections: List<Projection>,
+    val type: Type,
+    val mutable: Boolean,
+    val underShared: Boolean,
+)
+
+sealed interface PlaceRoot {
+    data class Local(val symbol: LocalSymbol) : PlaceRoot
+    data class Temporary(val expr: ExprNode) : PlaceRoot
+}
+
+sealed interface Projection {
+    data class Field(val owner: StructSymbol, val index: Int) : Projection
+    data object ArrayIndex : Projection
+    data object VecIndex : Projection
+    data object DerefRef : Projection
+    data object DerefBox : Projection
+}
+```
+
+- `ExprChecker.checkPlace(expr)` 成功时写入 `places[expr] = placeInfo`；
+- 非 place 表达式没有条目；
+- `mutable` / `underShared` 保留现有 `Place` 的语义；
+- `Temporary` 表示需要 materialize 的值表达式（`&mut 3`、`make_array()[0]`、`Vec::new().push(5)`）。
+- `PlaceInfo.type` 应等于 `expr.type`，`ModelVerifier` 校验。
+
+#### 3.7.2 求值顺序（IR 必须遵守）
+
+- 普通二元/比较/下标：先左后右；
+- 调用实参、数组元素、结构体字段初始化：源码顺序，从左到右；
+- 普通赋值：先 RHS，再目标地址，最后 store；
+- 复合赋值：先 RHS，再目标地址，再读旧值、计算、写回；目标地址只求值一次；
+- `&&` / `||`：短路，左侧先求值；
+- 数组 repeat `[e; n]`：`e` 只求值一次，然后复制 n 份；
+- 结构体字面量：按源码顺序求值，按声明顺序布局。
+
+这些规则不需要额外的侧表（AST 已保留源码顺序），但 IR 不能擅自重排；`PlaceInfo` 的存在是为了让“目标地址只求值一次”有据可依。
+
+#### 3.7.3 copy/move（可选）
+
+- 至少使用 `Capabilities.isCopy(type)` 判断读取是 copy 还是 move；
+- 规范允许“在没有可观察差异时复用存储”，且测试排除 use-after-move，所以 IR 可以按位复制；
+- 如果需要更精确，可增加 `copyMove: Map<ExprNode, CopyMoveKind>`，但不是 P0。
+
+### 3.8 derive 合成
+
+```kotlin
+class DerivedMethodInfo(
+    val owner: StructSymbol,
+    val trait: Derive,              // CLONE / PARTIAL_EQ / EQ
+    val mangledName: String,
+    val signature: FunctionSignature,
+)
+```
+
+- `GlobalConstraints` 目前做 derive 能力检查；扩展它（或新增 `DerivePlanner`）生成 `DerivedMethodInfo`：
+  - `Clone`：为 struct 生成类型定向的 clone；
+  - `PartialEq`：为 struct 生成逐字段比较；
+  - `Eq`：没有新操作，仍用 `PartialEq`；
+- 生成规则：
+  - 逐字段按**字段类型**递归，不通过名字查找；
+  - `Box<T>` / `Vec<T>` 递归到元素类型；
+  - 标量、共享引用按位复制/比较；
+  - 递归类型（通过 `Box`/`Vec`）用循环/惰性生成，避免无限展开；
+- 名字竞争：
+  - 显式 `Type::clone(&x)` 优先选择用户定义的关联方法（规范：inherent 优先）；
+  - 点调用 `.clone()` 如果用户方法和 derived 方法竞争，属于 UB，测试排除；
+  - 但 struct 的 derived clone 在克隆字段时必须用 derived 规则，绕过用户定义的 `clone`（官方用例 `generated clones bypass dot lookup`）。
+
+### 3.9 运行时/内建映射
+
+```kotlin
+enum class BuiltinMethodKind {
+    BOX_NEW, VEC_NEW, VEC_LEN, VEC_IS_EMPTY, VEC_PUSH, VEC_REMOVE,
+    BOX_CLONE, VEC_CLONE, ARRAY_LEN,
+}
+```
+
+- `BuiltinFunctionSymbol`（`print_i32` / `println_i32` / `get_i32`）在 model 里保留签名；
+- IR 通过 `RuntimeNames` 映射到 `printf` / `scanf` / `malloc`；
+- `Vec` / `Box` 的 clone/equality/push/remove 可以按元素类型单态化生成辅助函数，名字由 `Mangler` 统一生成；
+- 所有运行时符号名集中管理，IR 不散落字符串。
+
+---
+
+## 4. 各阶段填充顺序
+
+建议的新 `SemanticAnalyzer`：
+
+```kotlin
+fun analyze(crate: CrateNode): SemanticModel {
+    val builder = ModelBuilder()
+    val ctx = SemanticContext(builder)
+
+    Builtins.install(ctx.globals)                  // 全局内建符号
+    CrateIndex(ctx).collect(crate.items)           // Struct/Function/Constant 符号
+    ImplRegistry(ctx).register(crate.items)        // 关联项
+    EntryChecker.check(crate)                      // main 契约；记录 entry 节点
+    ctx.constEval.evaluateAll(crate)               // 常量值 → constValues
+    StructResolver(ctx).resolve(crate.items)       // 字段类型 → typeRefs
+    LayoutPass(ctx).compute(crate.items)           // StructInfo / StructLayout
+    FunctionResolver(ctx).resolve(crate.items)     // 签名 + FunctionInfo
+    GlobalConstraints(ctx).check(crate.items)      // derive 能力 + DerivedMethodInfo
+    BodyChecker(ctx).check(crate.items)            // 局部变量 / letBindings / stmtDiverges
+    SlotAllocator(ctx).assign()                    // LocalSymbol.slot
+    return builder.build(crate, ctx.globals)       // 只读 model
+}
+```
+
+| 阶段 | 新增记录 |
+|---|---|
+| `Builtins` | 全局类型/函数符号 |
+| `CrateIndex` | `StructSymbol` / `FunctionSymbol` / `ConstantSymbol`，声明顺序 |
+| `ImplRegistry` | `StructSymbol.associatedValues`、impl owner |
+| `EntryChecker` | `entry: FnNode`（或 main 符号） |
+| `ConstEval` | `constValues` |
+| `StructResolver` | `typeRefs`（字段类型）、`StructSymbol.fields` |
+| `LayoutPass` | `StructInfo.layout` / `fieldIndex` |
+| `FunctionResolver` | `FunctionSignature`、`FunctionInfo`（params/self） |
+| `GlobalConstraints` | `DerivedMethodInfo` |
+| `BodyChecker` | `letBindings`、`FunctionInfo.locals`、`stmtDiverges` |
+| `SlotAllocator` | `LocalSymbol.slot` |
+| `ExprChecker` | `pathBindings` / `callTargets` / `methodTargets` / `fieldAccesses` / `structLiterals` / `adjustments` / `loopInfos` / `breakTargets` / `continueTargets` / `places` |
+
+> `ExprChecker` 在 `BodyChecker` 内部运行，所以它的记录发生在最后一行之前。
+
+---
+
+## 5. 不变式与 `ModelVerifier`
+
+对 accepted program，`SemanticModel` 必须满足：
+
+1. 所有产生值的 `ExprNode.type` 非 `null` 且不是 `UnknownType`；
+2. 所有 `PathExprNode`（非调用被调者）有 `pathBindings`；
+3. 所有 `CallExprNode` 有 `callTargets`；
+4. 所有 `MethodCallExprNode` 有 `methodTargets`；
+5. 所有 `FieldExprNode` 有 `fieldAccesses`，且 `index` 在字段范围内；
+6. 所有 `StructLitNode` 有 `structLiterals`；
+7. 所有 `LetNode` 有 `letBindings`，且 `LocalSymbol.slot >= 0`；
+8. 同一函数内 `LocalSymbol.id` / `slot` 唯一；
+9. 所有 `BreakExprNode` / `ContinueExprNode` 有目标 `LoopInfo`；
+10. 所有 `StructNode` 有 `StructInfo` / `StructLayout`；
+11. 所有 `ConstNode` 有 `ConstValue`；
+12. 所有可达的 `TypeRefNode` 有 `typeRefs`；
+13. `entry` 是非空、顶层、签名合法的函数；
+14. 同一个 key 被重复记录时，值必须一致（`ModelBuilder.record` 里 assert）。
+
+实现：
+
+```kotlin
+object ModelVerifier {
+    fun verify(crate: CrateNode, model: SemanticModel) {
+        // 遍历 AST，检查上面的不变式
+    }
+}
+```
+
+- 默认只在 `--verify-model` 或调试构建中运行；
+- 运行时机：`analyze` 成功后、返回 model 之前；
+- reject 不需要 model，因此 verifier 只对 accepted program 有意义。
+
+### 5.1 允许的例外
+
+- `ExprNode.type == UnknownType` 只允许出现在规范明确为 UB、且测试排除的路径（例如无类型实参的 `Vec::new()`、空数组无期望类型）。建议在语义阶段直接拒绝这些程序，而不是把 `UnknownType` 留到 IR。
+- `PathExprNode` 作为 `CallExprNode.callee` 时，不要求值类型；由 `callTargets` 表达语义。
+
+---
+
+## 6. 实施阶段
+
+每个阶段结束都要：
+
+- `make compiler` 绿；
+- `python3 scripts/check_semantic.py` 保持通过（本地 236 条）；
+- `python3 scripts/check_frontend.py` 保持 53/442；
+- `tests/official/codegen` 的 60 个程序保持 `--stage semantic` 全部 exit 0；
+- 不改变 reject 行为（除非该阶段明确修语义规则）。
+
+### Phase 0：脚手架（已完成，2026-11-18）
+
+- [x] 新增 `src/main/kotlin/rx/semantic/SemanticModel.kt`：`SemanticModel`、`ModelBuilder`、`Tables`、查询方法。
+- [x] 新增 `ModelBuilder.record*` 系列（重复 key 一致性 assert）。
+- [x] `SemanticAnalyzer.analyze` 返回 `SemanticModel`；`Main.kt` 暂时忽略返回值。
+- [x] `SemanticContext` 持有 `ModelBuilder`。
+- [x] 验收：`make compiler` 通过；accept/reject 冒烟行为不变。
+
+Phase 0 实际落地内容：
+
+| 文件 | 作用 |
+|---|---|
+| `semantic/ConstValue.kt` | 把 `ConstValue` 从 `ConstEval` 内部提升为顶层类型，供 model/IR 使用 |
+| `semantic/ModelTypes.kt` | `StructInfo` / `StructLayout` / `FunctionInfo` / `ConstantInfo` / `DerivedMethodInfo` |
+| `semantic/BindingTypes.kt` | `PathBinding` / `CallTarget` / `MethodTarget` / `ReceiverAdjustment` / `FieldAccess` |
+| `semantic/FlowTypes.kt` | `TypeAdjustment` / `LoopInfo` / `PlaceInfo` / `Projection` |
+| `semantic/SemanticModel.kt` | 只读 `SemanticModel` + 写入侧表的 `ModelBuilder` + `Tables` + `Mangler` |
+| `semantic/SemanticContext.kt` | 构造函数新增 `model: ModelBuilder` |
+| `semantic/SemanticAnalyzer.kt` | `analyze` 返回 `SemanticModel`，最后调用 `builder.build(...)` |
+| `semantic/ConstEval.kt` | 删除内部 `ConstValue`，新增 `evaluatedValue(symbol)` 访问器 |
+
+Phase 0 已填充的 model 内容：
+
+- `structs`：`StructSymbol` + 字段名→声明顺序下标（`layout` 仍为 null）；
+- `functions`：顶层函数 + impl 方法，含 `owner`、`mangledName`、已有签名；
+- `constants`：顶层/关联常量 + `ConstEval` 已求出的值；
+- `entry`：顶层 `main` 的 `FunctionInfo`。
+
+Phase 0 尚未填充（后续 Phase）：
+
+- `typeRefs` 侧表（Phase 1）；
+- `pathBindings` / `callTargets` / `methodTargets` / `fieldAccesses` / `structLiterals`（Phase 2）；
+- `FunctionInfo.params/selfLocal/locals`、`letBindings`（Phase 3）；
+- `StructInfo.layout`、`constValues` 之外的布局信息（Phase 4）；
+- `loopInfos` / `breakTargets` / `continueTargets` / `stmtDiverges`（Phase 5）；
+- `places` / `adjustments`（Phase 6）；
+- `derivedMethods`（Phase 7）。
+
+> 注：Phase 0 的 `ConstantInfo.value` 已经能拿到 `ConstEval` 的结果，因此 `constValues` 表在 Phase 0 就已开始填充；Phase 4 只需要把它形式化并补布局。
+
+### Phase 1：类型与 `TypeRef`
+
+- [ ] `SemanticContext.resolveType` 写入 `typeRefs`。
+- [ ] 补写 `BodyChecker.checkFunctionBody` 的函数体块类型。
+- [ ] `ExprChecker` 所有产生值的分支确保 `type` 具体化。
+- [ ] 处理调用被调者 Path 的例外。
+- [ ] 验收：`ModelVerifier` 的类型部分在 accept 语料上通过。
+
+### Phase 2：名字绑定
+
+- [ ] `PathExprNode → PathBinding`。
+- [ ] `CallExprNode → CallTarget`。
+- [ ] `MethodCallExprNode → MethodTarget`（先记录目标，receiver adjustment 可以先留空/最简）。
+- [ ] `FieldExprNode → FieldAccess`。
+- [ ] `StructLitNode → StructSymbol`。
+- [ ] `LetNode → LocalSymbol`。
+- [ ] `FnNode → FunctionInfo`（Phase 0 已建立摘要；这里补 params/selfLocal/locals 的绑定）。
+- [ ] 验收：`ModelVerifier` 的绑定部分通过。
+
+### Phase 3：局部变量与槽位
+
+- [ ] `LocalSymbol` 增加 `id` / `owner` / `slot`。
+- [ ] `FunctionInfo.params` / `selfLocal` / `locals`。
+- [ ] `SlotAllocator`。
+- [ ] shadowing 测试：`tests/official/semantic/names-and-shadowing/acc-shadowing...`。
+- [ ] 验收：同一函数内 id/slot 唯一；`letBindings` 全部存在。
+
+### Phase 4：常量与布局
+
+- [ ] `ConstValue` 顶层化 / 公开访问。
+- [ ] `ConstEval` 写入 `constValues`。
+- [ ] `ConstantInfo`。
+- [ ] `LayoutPass`：`StructInfo.layout` / `fieldIndex`。
+- [ ] `GlobalConstraints` 复用布局 DFS 或与新 pass 协调。
+- [ ] 验收：所有 struct 有 layout；所有常量有值。
+
+### Phase 5：控制流
+
+- [ ] `LoopInfo` / `BreakInfo`。
+- [ ] `loopInfos` / `breakTargets` / `continueTargets`。
+- [ ] `stmtDiverges`。
+- [ ] 修正裸 `break` 的 `UnitType`（见 §7）。
+- [ ] 验收：`loops-and-jumps`、`blocks-if-and-never`、`unreachable-checks` 仍通过；model 中 break/continue 目标完整。
+
+### Phase 6：coercion 与 place
+
+- [ ] `TypeAdjustment` / `AdjustmentStep` / `planAdjustment`。
+- [ ] coercion 站点记录。
+- [ ] `PlaceInfo` / `PlaceRoot` / `Projection`。
+- [ ] `checkPlace` 成功时写入 `places`。
+- [ ] 验收：引用/可变性相关语料仍通过；model 中 place 信息完整。
+
+### Phase 7：derive 与运行时映射
+
+- [ ] `DerivedMethodInfo`。
+- [ ] `Mangler` / `RuntimeNames`。
+- [ ] `main` wrapper 约定。
+- [ ] 验收：`copy-clone-and-equality`、`trait-dispatch-and-reference-equality` 相关语义用例仍通过。
+
+### Phase 8：语义规则修正
+
+- [ ] 引用相等：比较被指对象，`&T`/`&mut T` 要求 `T: PartialEq`。
+- [ ] 裸 `break` 的载荷是 `()`。
+- [ ] 未知内建/关联项报错。
+- [ ] 函数/关联函数作值报错。
+- [ ] 无类型实参的 `Box::new` / `Vec::new`、无期望类型的空数组：拒绝（UB，测试排除）。
+- [ ] 方法 receiver 按值 self 的 move 语义（可选，测试排除）。
+- [ ] 验收：本地 236/236；评测机 239/239；codegen 60/60 semantic。
+
+### Phase 9：dump 与 IR 交接
+
+- [ ] `--dump-semantic`：打印 structs/layouts/functions/locals/consts/derive 摘要。
+- [ ] 可选 `--dump-bindings`：按函数打印 `Path/Call/Method/Field` 绑定。
+- [ ] 文档更新：在 `docs/semantic_design.md` 末尾加链接。
+- [ ] 之后开始 `--stage ir`。
+
+---
+
+## 7. 需要同步修复的语义规则
+
+以下问题会影响 IR 正确性，建议在 Phase 5/8 修复：
+
+### 7.1 引用相等
+
+规范：
+
+> Reference operands compare target values, not addresses.
+
+当前 `Capabilities.supportsPartialEq` 对 `RefType` 直接返回 `true`，注释写“引用比的是地址”。应改为：
+
+```kotlin
+is RefType -> supportsPartialEq(type.inner)
+```
+
+并且 IR 对 `==` / `!=` 的 `RefType` 操作数要解引用后比较被指值，不能比较指针。
+
+### 7.2 裸 `break` 的载荷
+
+规范：
+
+> A bare `break;` supplies `()`.
+
+当前 `checkBreak` 在 `value == null` 时只记 `breakDiverges.add(false)`，没有把 `UnitType` 加入 `breakTypes`，导致 `let x = loop { break; };` 的类型是 `!` 而不是 `()`。修复：
+
+```kotlin
+if (value != null) { ... }
+else {
+    loop.breakTypes.add(UnitType)
+    loop.breakDiverges.add(false)
+}
+```
+
+### 7.3 未知内建/关联项
+
+- `resolveCallTarget` 对 `Box`/`Vec` 找不到方法时返回 `null`，`checkCallExpr` 静默返回 `UnknownType`；
+- `checkMultiSegmentPath` 对不存在的关联值返回 `UnknownType`。
+
+应改为明确抛出 `SemanticError`，保证 accepted program 不会出现“没有目标的调用”。
+
+### 7.4 函数/关联函数作值
+
+`checkSingleSegmentValuePath` / `checkMultiSegmentPath` 对函数符号返回 `UnknownType`。Rx 里函数不是一等值，建议明确报错：
+
+- `let f = foo;` → error；
+- `let f = S::bar;` → error（除非是常量）。
+
+### 7.5 无类型实参的容器/空数组
+
+- `Box::new(7)` / `Vec::new()`：规范为 UB，测试排除；建议拒绝，避免 `BoxType(UnknownType)`。
+- `[]` 没有期望类型：同样建议拒绝 “cannot infer element type”。
+
+### 7.6 函数体块类型
+
+`BodyChecker.checkFunctionBody` 只计算 `bodyType`，没有写回 `node.body.type`；补上，保持“每个产生值的表达式都有 type”的不变式。
+
+### 7.7 方法 receiver 的按值 self（可选）
+
+`resolveMethod` 会剥掉引用后找到 `fn take(self)`，即使 receiver 是 `&S`。规范测试排除 move out of borrowed content，所以不是必须诊断；但 IR 传参时要按 `T: Copy` 决定复制，非 Copy 的路径测试不会出现。建议在 model 的 `ReceiverAdjustment` 里明确记录，IR 按规则处理。
+
+---
+
+## 8. 测试与验收
+
+### 8.1 回归命令
+
+```bash
+make compiler
+python3 scripts/check_frontend.py          # lex 53 / parse 442
+python3 scripts/check_semantic.py          # 本地 236 条
+```
+
+codegen 语义冒烟：
+
+```bash
+for f in $(find tests/official/codegen -name '*.rx' | sort); do
+  ./scripts/rxc --stage semantic "$f" >/dev/null 2>&1 || echo "FAIL $f"
+done
+```
+
+### 8.2 model 验收
+
+- 所有 accept 用例：`ModelVerifier` 通过；
+- 所有 reject 用例：仍然 exit 1（不要求 model）；
+- 重点抽查：
+  - `names-and-shadowing`（局部身份/槽位）；
+  - `methods-and-self`（receiver 调整）；
+  - `references-and-mutability`（place/mutable）；
+  - `loops-and-jumps`（loop/break/continue）；
+  - `constants-and-paths` / `constant-errors`（常量值）；
+  - `comprehensive-owned-tree`（Box/Vec/derive）；
+  - `trait-dispatch-and-reference-equality`（引用相等/derived clone）。
+
+### 8.3 评测机
+
+- 本地 semantic 236；评测机 corpus 239（`1abfeaef...`）。
+- 修改后重新 `make dist` 并提交 `dist/`，再在 rxoj 上跑 Semantic 套件。
+- IR 阶段本地需要 clang；当前环境未安装，先用 `--stage ir` 输出文本 + `clang` 手动验证。
+
+---
+
+## 9. 风险与未决问题
+
+1. **`ExprNode.type` 与侧表重复**：本文档选择保留 `ExprNode.type`（已有字段，无包依赖），侧表只存新产物。不要同时维护两份类型。
+2. **`TypeRefNode` 缓存与 `Self`**：同一个 `TypeRefNode` 只能在一个上下文解析；二次解析结果不一致时 assert。
+3. **coercion 记录的工作量**：先记录影响 IR 的调整（引用/Box 解引用），identity 可省略；`join` 的 LUB 调整后续补齐。
+4. **布局约定**：bool 4 字节、`Vec` 句柄等是建议，不是规范强制；IR 前敲定并写进 IR 文档。
+5. **`Vec` 表示**：header 分配 vs 内联 `{data,len,cap}`；本文档建议 4 字节句柄，简化 ABI。
+6. **derive 递归**：`Box`/`Vec` 递归类型要惰性生成，避免无限展开；用户方法与 derived 方法的竞争按规范 UB 处理（测试排除）。
+7. **拒绝行为变化**：Phase 1–7 只记录、不改变检查；Phase 8 的修正要逐条跑全量语料。
+8. **`Scope` 暴露**：IR 不需要 `Scope` 树；如果后续调试需要，可以额外导出只读视图。
+9. **`UnknownType`**：accepted program 不应出现；UB 路径建议直接拒绝，避免 IR 处理 `?`。
+
+---
+
+## 10. 附录
+
+### 10.1 建议的 size / align
+
+| 类型 | size | align |
+|---|---|---|
+| `i32/u32/isize/usize` | 4 | 4 |
+| `bool` | 4 | 4 |
+| `&T` / `&mut T` / `Box<T>` / `Vec<T>` | 4 | 4 |
+| `()` | 0 | 1 |
+| `[T; N]` | `size(T) * N` | `align(T)` |
+| struct | 字段顺序累加 + 尾部对齐 | 最大字段 align |
+
+### 10.2 mangling
+
+| 实体 | 名字 |
+|---|---|
+| 顶层函数 `f` | `rx$f` |
+| 方法 `S::m` | `rx$S$m` |
+| 关联常量 `S::N` | 不需要函数名；常量值内联或 `rx$S$N` |
+| 内建函数 | `rx$builtin$print_i32` 等 |
+| 用户 `main` | `rx$main` |
+| 导出入口 | `main` |
+
+### 10.3 `AdjustmentStep` 与 `ReceiverStep` 的区别
+
+- `AdjustmentStep`：表达式**值**的类型调整（coercion），IR 可能需要取地址/解引用/重借用；
+- `ReceiverStep`：方法调用 receiver 的调整链，专门描述“从 receiver 表达式到 self 形参”的过程。
+
+两者都只记录“需要做什么”，不记录具体指令；指令由 IR 生成。
+
+### 10.4 最小可用顺序
+
+如果时间有限，按下面顺序先做：
+
+1. `SemanticModel` + `typeRefs` + `pathBindings` + `letBindings`；
+2. `fieldAccesses` + `structLiterals` + `callTargets` + `methodTargets`；
+3. `LocalSymbol.id/slot`；
+4. `LayoutPass`；
+5. `constValues`；
+6. `loopInfos` / `breakTargets` / `continueTargets`；
+7. `places` / `adjustments`；
+8. `derivedMethods`。
+
+前 6 项是 IR 的硬依赖；`places` / `adjustments` 可以在 IR 实现过程中逐步补，但一旦发现 IR 在重复名字解析，就说明侧表漏了。
