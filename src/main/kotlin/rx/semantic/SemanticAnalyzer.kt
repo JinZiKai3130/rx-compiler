@@ -27,8 +27,9 @@ import rx.ast.CrateNode
  * 阶段顺序是硬约束：2 必须在 4/5/6/8 之前（关联项在那里登记），
  * 5/6 必须在 8 之前（body 检查要用字段表和签名）。
  *
- * Phase 0 的 model 只包含声明摘要（struct/function/constant）；
- * 名字绑定、类型缓存、局部槽位、布局等侧表由后续 Phase 逐步填充。
+ * Phase 0 建立了声明摘要（struct/function/constant）；
+ * Phase 1 补上了类型侧表（`typeRefs`）和表达式/块的类型写回。
+ * 名字绑定、局部槽位、布局等侧表由后续 Phase 逐步填充。
  *
  * 约定：fail-fast——第一个语义错误立即抛 [SemanticError]，CLI 捕获后 exit 1；
  * 因此只有 accepted program 才需要（也才会）返回完整的 model。

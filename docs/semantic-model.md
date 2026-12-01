@@ -219,6 +219,29 @@ enum class AdjustmentStep {
 - 当前 `Coercion.assignable` / `join` 只判断“能不能”，不产出调整步骤；实现时增加 `planAdjustment(from, to): List<AdjustmentStep>?`，复用同样的规则。
 - 实现顺序建议：先只记录 `&mut T → &T`、`&Box<T> → &T` 这类会影响 IR 生成（需要解引用/取地址）的调整；identity 可以省略。
 
+#### 3.1.4 与 Rust 类型检查的对应
+
+这一阶段处理的是 Rust 编译器里的**类型解析 + 类型检查结果保存**，不是借用检查，也不是布局/单态化：
+
+| Rx 侧 | Rust/rustc 侧 | 说明 |
+|---|---|---|
+| `TypeRefNode` | `ast::Ty` / `hir::Ty` | 源码里写出来的类型语法 |
+| `Type`（`i32`/`StructType`/`RefType`/...） | `Ty<'tcx>` / `TyKind` | 编译器理解的语义类型 |
+| `SemanticContext.resolveType` | `rustc_ast_lowering` + `rustc_hir_analysis::lower_ty` | 把类型语法解析成语义类型，检查名字/arity/`Self` |
+| `typeRefs` 侧表 | HIR 类型映射 / `TypeckResults` 的一部分 | 每个类型节点解析后的结果，供后续阶段复用 |
+| `ExprNode.type` / `SemanticModel.typeOf` | `TypeckResults::node_type(expr.hir_id)` | 每个表达式检查后的类型 |
+| `check(expr, expected)` 的 expected 传播 | `rustc_hir_typeck::Expectation` / coercion sites | 字面量定型、`if`/`break`/`return` 的目标类型 |
+| `resolveType` 里的 `Self` 处理 | impl 内的 `SelfTy` / `TyKind::Adt` | `Self` 只在 struct/impl 上下文有意义 |
+| `Box<T>`/`Vec<T>` arity 检查 | `lower_ty` 的 generic argument 检查 | 容器必须有一个具体类型实参 |
+
+不包含：
+
+- Rust 的 `rustc_borrowck` / MIR borrow check（Rx 的引用有效性由测试保证，不做借用检查器）；
+- Rust 的 `rustc_target::abi::layout_of`（对应本文档 Phase 4 的 `LayoutPass`）；
+- Rust 的 monomorphization（Rx 只有内建容器，没有用户泛型实例化）。
+
+因此 Phase 1 的产物可以理解为“**一个简化版 `TypeckResults` 的类型部分**”：IR 读它就知道每个表达式的类型、每个类型注解解析成了什么，不需要再跑一遍类型推导。
+
 ### 3.2 名字绑定
 
 #### 3.2.1 `PathBinding`
@@ -736,13 +759,31 @@ Phase 0 尚未填充（后续 Phase）：
 
 > 注：Phase 0 的 `ConstantInfo.value` 已经能拿到 `ConstEval` 的结果，因此 `constValues` 表在 Phase 0 就已开始填充；Phase 4 只需要把它形式化并补布局。
 
-### Phase 1：类型与 `TypeRef`
+### Phase 1：类型与 `TypeRef`（已完成，2026-12-01）
 
-- [ ] `SemanticContext.resolveType` 写入 `typeRefs`。
-- [ ] 补写 `BodyChecker.checkFunctionBody` 的函数体块类型。
-- [ ] `ExprChecker` 所有产生值的分支确保 `type` 具体化。
-- [ ] 处理调用被调者 Path 的例外。
-- [ ] 验收：`ModelVerifier` 的类型部分在 accept 语料上通过。
+- [x] `SemanticContext.resolveType` 写入 `typeRefs`。
+- [x] 补写 `BodyChecker.checkFunctionBody` 的函数体块类型。
+- [x] `ExprChecker` 所有产生值的分支确保 `type` 具体化。
+- [x] 处理调用被调者 Path 的例外。
+- [x] 验收：`ModelVerifier` 的类型部分在 accept 语料上通过。
+
+Phase 1 实际落地内容：
+
+| 文件 | 作用 |
+|---|---|
+| `semantic/SemanticContext.kt` | `resolveType` 在返回前写 `typeRefs`，并检查重复解析一致性 |
+| `semantic/BodyChecker.kt` | `checkBlock` 统一写回 `BlockExprNode.type`（函数体块不再漏类型） |
+| `semantic/ConstEval.kt` | 常量表达式（const 初值 / 数组长度 / repeat 长度）也写回 `ExprNode.type` |
+| `semantic/SemanticModelVerifier.kt` | Phase 1 类型完整性检查：TypeRef 已解析、类型具体、值表达式有类型 |
+| `rx/Main.kt` | 新增 `--verify-model` 开发期开关；失败时 exit 3 |
+
+验证结果（本地语料）：
+
+- `tests/official/semantic`：accept **69/69** 通过 model 验证，reject **167/167** 仍正常拒绝；
+- `tests/official/codegen`：**60/60** 通过 model 验证；
+- `make compiler` 通过。
+
+> 说明：`--verify-model` 默认关闭，不影响 `SEMANTIC` 的 0/1 退出码契约；它只用于开发期自检。调用被调者 `PathExprNode` 是唯一不要求值类型的表达式位置，由 `callTargets` 表达语义。
 
 ### Phase 2：名字绑定
 

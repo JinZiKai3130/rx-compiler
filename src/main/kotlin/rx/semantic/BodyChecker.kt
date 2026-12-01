@@ -128,14 +128,19 @@ class BodyChecker(private val ctx: SemanticContext) {
             }
 
             val tail = block.tail
-            if (tail != null) {
+            val result = if (tail != null) {
                 val tailType = exprs.check(tail, expected)
                 block.diverges = diverges || tail.diverges
-                return tailType
+                tailType
+            } else {
+                block.diverges = diverges
+                if (diverges) NeverType else UnitType
             }
 
-            block.diverges = diverges
-            return if (diverges) NeverType else UnitType
+            // 函数体块不会经过 ExprChecker.check（BodyChecker 直接调用这里），
+            // 所以块类型必须在这里写回，保证“每个值表达式都有 type”的不变式。
+            block.type = result
+            return result
         } finally {
             ctx.currentScope = savedScope
         }

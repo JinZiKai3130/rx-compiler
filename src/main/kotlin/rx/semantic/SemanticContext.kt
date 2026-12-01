@@ -37,16 +37,27 @@ class SemanticContext(
     // 类型解析：源码写法（TypeRefNode）→ 内部类型（Type）
     // ------------------------------------------------------------------
 
-    /** 把源码里的类型写法翻译成内部类型；所有类型合法性检查都在这里。 */
-    fun resolveType(ref: TypeRefNode): Type = when (ref) {
-        is UnitTypeNode  -> UnitType
-        is RefTypeNode   -> RefType(ref.mutable, resolveType(ref.inner))
-        is ArrayTypeNode -> ArrayType(
-            resolveType(ref.element),
-            constEval.requireUsize(ref.length),   // 数组长度是常量上下文
-        )
-        is PathTypeNode  -> resolvePathType(ref)
-        else -> throw SemanticError(ref.span, "unsupported type reference")
+    /**
+     * 把源码里的类型写法翻译成内部类型；所有类型合法性检查都在这里。
+     *
+     * 解析成功后把结果写进 `SemanticModel.typeRefs`：IR 阶段没有 `currentSelfType`
+     * 之类的上下文，不能重新解析 `Self` / 数组长度，只能读这张表。
+     * 同一个 `TypeRefNode` 可能被多个阶段解析（例如签名阶段和函数体阶段），
+     * `recordTypeRef` 会检查两次结果一致。
+     */
+    fun resolveType(ref: TypeRefNode): Type {
+        val type = when (ref) {
+            is UnitTypeNode  -> UnitType
+            is RefTypeNode   -> RefType(ref.mutable, resolveType(ref.inner))
+            is ArrayTypeNode -> ArrayType(
+                resolveType(ref.element),
+                constEval.requireUsize(ref.length),   // 数组长度是常量上下文
+            )
+            is PathTypeNode  -> resolvePathType(ref)
+            else -> throw SemanticError(ref.span, "unsupported type reference")
+        }
+        model.recordTypeRef(ref, type)
+        return type
     }
 
     /** 兼容只关心校验、不关心结果的调用点。 */

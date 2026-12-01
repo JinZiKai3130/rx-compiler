@@ -1,0 +1,237 @@
+package rx.semantic
+
+import rx.ast.*
+
+/**
+ * Phase 1：检查 `SemanticModel` 里“类型”相关的不变式是否完整。
+ *
+ * 这里只做**类型**检查，不做名字绑定/槽位/布局检查（那些属于后续 Phase）。
+ * 它回答三个问题：
+ *
+ * 1. 每个 `TypeRefNode`（字段/参数/返回/let/cast/数组元素/泛型实参）是否都有解析结果？
+ * 2. 每个解析结果是否是具体类型（不能残留 [UnknownType]）？
+ * 3. 每个产生值的表达式是否都有具体类型？
+ *
+ * 两个例外：
+ * - `CallExprNode.callee` 是“被调者 Path”，不是值位置；它的语义由调用目标表达，
+ *   所以不要求 `callee.type`；
+ * - 常量表达式（`ConstNode.value`、数组长度、repeat 长度）由 [ConstEval] 填写类型，
+ *   它们仍然要满足“有具体类型”。
+ *
+ * 只对 accepted program 有意义：reject 在语义阶段就抛错，不会构造 model。
+ * 返回问题列表而不是直接抛异常，方便 `--verify-model` 一次报告多处问题。
+ */
+object SemanticModelVerifier {
+
+    fun verify(crate: CrateNode, model: SemanticModel): List<String> =
+        Checker(model).also { it.checkCrate(crate) }.issues
+
+    private class Checker(private val model: SemanticModel) {
+        val issues = mutableListOf<String>()
+
+        // ------------------------------------------------------------------
+        // 声明层
+        // ------------------------------------------------------------------
+
+        fun checkCrate(crate: CrateNode) {
+            crate.items.forEach(::checkItem)
+        }
+
+        private fun checkItem(item: ItemNode) {
+            when (item) {
+                is StructNode -> item.fields.forEach { checkTypeRef(it.type) }
+
+                is FnNode -> {
+                    for (param in item.params) {
+                        if (param is FnParam) checkTypeRef(param.type)
+                    }
+                    item.returnType?.let(::checkTypeRef)
+                    checkExpr(item.body)
+                }
+
+                is ConstNode -> {
+                    checkTypeRef(item.type)
+                    checkExpr(item.value)
+                }
+
+                is ImplNode -> {
+                    checkTypeRef(item.target)
+                    item.items.forEach(::checkItem)
+                }
+
+                is UseNode -> Unit
+                else -> issue(item.span, "unhandled item ${item::class.simpleName}")
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 语句层
+        // ------------------------------------------------------------------
+
+        private fun checkStmt(stmt: StmtNode) {
+            when (stmt) {
+                is LetNode -> {
+                    stmt.declaredType?.let(::checkTypeRef)
+                    checkExpr(stmt.initializer)
+                }
+
+                is ExprStmtNode -> checkExpr(stmt.expr)
+
+                else -> issue(stmt.span, "unhandled statement ${stmt::class.simpleName}")
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 表达式层
+        // ------------------------------------------------------------------
+
+        /**
+         * [valuePosition] = false 只用于 `CallExprNode.callee`：
+         * 被调者 Path 没有值类型，但仍然要检查它携带的泛型实参类型。
+         */
+        private fun checkExpr(expr: ExprNode, valuePosition: Boolean = true) {
+            if (valuePosition) requireConcreteType(expr)
+
+            when (expr) {
+                is IntLitNode, is BoolLitNode, is UnitLitNode -> Unit
+
+                is PathExprNode -> {
+                    // a::<T>::b 的泛型实参也是真正的 TypeRefNode。
+                    expr.segments.forEach { segment ->
+                        segment.genericArgs.forEach(::checkTypeRef)
+                    }
+                }
+
+                is BlockExprNode -> {
+                    expr.statements.forEach(::checkStmt)
+                    expr.tail?.let { checkExpr(it) }
+                }
+
+                is UnaryExprNode -> checkExpr(expr.operand)
+                is ReferenceExprNode -> checkExpr(expr.operand)
+
+                is BinaryExprNode -> {
+                    checkExpr(expr.left)
+                    checkExpr(expr.right)
+                }
+
+                is AssignExprNode -> {
+                    checkExpr(expr.target)
+                    checkExpr(expr.value)
+                }
+
+                is CallExprNode -> {
+                    // 被调者不是值位置；调用目标由 callTargets 表达。
+                    checkExpr(expr.callee, valuePosition = false)
+                    expr.args.forEach { checkExpr(it) }
+                }
+
+                is MethodCallExprNode -> {
+                    checkExpr(expr.receiver)
+                    expr.name.genericArgs.forEach(::checkTypeRef)
+                    expr.args.forEach { checkExpr(it) }
+                }
+
+                is FieldExprNode -> checkExpr(expr.receiver)
+
+                is IndexExprNode -> {
+                    checkExpr(expr.receiver)
+                    checkExpr(expr.index)
+                }
+
+                is ContinueExprNode -> Unit
+
+                is BreakExprNode -> expr.value?.let { checkExpr(it) }
+
+                is ReturnExprNode -> expr.value?.let { checkExpr(it) }
+
+                is CastExprNode -> {
+                    checkExpr(expr.expr)
+                    checkTypeRef(expr.targetType)
+                }
+
+                is LoopExprNode -> checkExpr(expr.block)
+
+                is WhileExprNode -> {
+                    checkExpr(expr.condition)
+                    checkExpr(expr.block)
+                }
+
+                is IfExprNode -> {
+                    checkExpr(expr.condition)
+                    checkExpr(expr.thenblock)
+                    expr.elseBranch?.let { checkExpr(it) }
+                }
+
+                is ArrayLitNode -> {
+                    expr.elements.forEach { checkExpr(it) }
+                    expr.repeat?.let { repeat ->
+                        checkExpr(repeat.element)
+                        checkExpr(repeat.length)   // 常量上下文，ConstEval 已填类型
+                    }
+                }
+
+                is StructLitNode -> expr.fields.forEach { checkExpr(it.value) }
+
+                else -> issue(expr.span, "unhandled expression ${expr::class.simpleName}")
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 类型层
+        // ------------------------------------------------------------------
+
+        private fun checkTypeRef(ref: TypeRefNode) {
+            val type = model.typeRefOrNull(ref)
+            if (type == null) {
+                issue(ref.span, "type reference was not resolved")
+            } else if (!isConcrete(type)) {
+                issue(ref.span, "type reference resolved to non-concrete type $type")
+            }
+
+            when (ref) {
+                is UnitTypeNode -> Unit
+                is RefTypeNode -> checkTypeRef(ref.inner)
+
+                is ArrayTypeNode -> {
+                    checkTypeRef(ref.element)
+                    // 数组长度是常量表达式；ConstEval.requireUsize 会写回 type。
+                    checkExpr(ref.length)
+                }
+
+                is PathTypeNode -> ref.segments.forEach { segment ->
+                    segment.genericArgs.forEach(::checkTypeRef)
+                }
+
+                else -> issue(ref.span, "unhandled type reference ${ref::class.simpleName}")
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 工具
+        // ------------------------------------------------------------------
+
+        private fun requireConcreteType(expr: ExprNode) {
+            val type = expr.type
+            if (type == null) {
+                issue(expr.span, "${expr::class.simpleName} has no type")
+            } else if (!isConcrete(type)) {
+                issue(expr.span, "${expr::class.simpleName} has non-concrete type $type")
+            }
+        }
+
+        /** 具体类型：不能含 [UnknownType]；容器/引用递归检查。 */
+        private fun isConcrete(type: Type): Boolean = when (type) {
+            UnknownType -> false
+            is RefType -> isConcrete(type.inner)
+            is ArrayType -> isConcrete(type.element)
+            is BoxType -> isConcrete(type.element)
+            is VecType -> isConcrete(type.element)
+            else -> true   // 整数 / bool / () / ! / struct
+        }
+
+        private fun issue(span: Span, message: String) {
+            issues += "${span.startLine}:${span.startColumn + 1}: $message"
+        }
+    }
+}

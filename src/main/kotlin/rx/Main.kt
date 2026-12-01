@@ -11,12 +11,13 @@ import rx.gen.RxLexer
 import rx.gen.RxParser
 import rx.semantic.SemanticAnalyzer
 import rx.semantic.SemanticError
+import rx.semantic.SemanticModelVerifier
 import java.io.IOException
 import kotlin.system.exitProcess
 
 private const val USAGE =
     "usage: rxc [--stage lex|parse|semantic] [--entry crate|item|expression|letStatement|typeRef]\n" +
-        "           [--dump-cst] [--dump-ast] [--tokens] <file.rx>"
+        "           [--dump-cst] [--dump-ast] [--tokens] [--verify-model] <file.rx>"
 
 /**
  * Rx compiler CLI.
@@ -25,7 +26,8 @@ private const val USAGE =
  *   0 = accepted (with --dump-ast: the AST was also built successfully)
  *   1 = lexing / parsing / semantic errors
  *   2 = usage / I/O error
- *   3 = parsed cleanly, but the AST builder does not support the construct yet
+ *   3 = parsed cleanly, but the AST builder does not support the construct yet,
+ *       or --verify-model found an incomplete semantic model
  */
 fun main(args: Array<String>) {
     var stage = "parse"
@@ -33,6 +35,7 @@ fun main(args: Array<String>) {
     var dumpCst = false
     var dumpAst = false
     var dumpTokens = false
+    var verifyModel = false
     val files = mutableListOf<String>()
 
     var index = 0
@@ -51,6 +54,7 @@ fun main(args: Array<String>) {
             "--dump-cst" -> dumpCst = true
             "--dump-ast" -> dumpAst = true
             "--tokens" -> dumpTokens = true
+            "--verify-model" -> verifyModel = true
             "-h", "--help" -> {
                 println(USAGE)
                 return
@@ -67,6 +71,7 @@ fun main(args: Array<String>) {
     if (entry !in ENTRY_RULES) usageError()
     if (stage == "lex" && (dumpAst || dumpCst)) usageError()
     if (stage == "semantic" && entry != "crate") usageError()
+    if (verifyModel && stage != "semantic") usageError()
     if (files.size != 1) usageError()
 
     val file = files[0]
@@ -122,7 +127,18 @@ fun main(args: Array<String>) {
                 exitProcess(3)
             }
             try {
-                SemanticAnalyzer().analyze(root)
+                val model = SemanticAnalyzer().analyze(root)
+
+                // 开发期自检：确认类型侧表完整。默认关闭，不影响验收行为。
+                if (verifyModel) {
+                    val issues = SemanticModelVerifier.verify(root, model)
+                    if (issues.isNotEmpty()) {
+                        for (issue in issues) {
+                            System.err.println("$file: error: [model] $issue")
+                        }
+                        exitProcess(3)
+                    }
+                }
             } catch (e: SemanticError) {
                 System.err.println(e.render(file))
                 exitProcess(1)

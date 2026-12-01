@@ -36,7 +36,10 @@ class SemanticModel internal constructor(
 
     /** 取 `TypeRefNode` 的解析结果。 */
     fun typeRef(ref: TypeRefNode): Type =
-        tables.typeRefs[ref] ?: error("SemanticModel: type reference at ${ref.span} is unresolved")
+        typeRefOrNull(ref) ?: error("SemanticModel: type reference at ${ref.span} is unresolved")
+
+    /** 取 `TypeRefNode` 的解析结果；未解析时返回 null（供 verifier/调试使用）。 */
+    fun typeRefOrNull(ref: TypeRefNode): Type? = tables.typeRefs[ref]
 
     /** 取路径表达式的名字绑定。 */
     fun bindingOf(path: PathExprNode): PathBinding =

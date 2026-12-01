@@ -101,30 +101,37 @@ class ConstEval(
         }
     }
 
-    private fun evaluate(expr: ExprNode, expected: Type?): ConstValue = when (expr) {
-        is IntLitNode -> ConstValue.IntValue(literalType(expr, expected), expr.value)
+    private fun evaluate(expr: ExprNode, expected: Type?): ConstValue {
+        val value = when (expr) {
+            is IntLitNode -> ConstValue.IntValue(literalType(expr, expected), expr.value)
 
-        is BoolLitNode -> ConstValue.BoolValue(expr.value)
+            is BoolLitNode -> ConstValue.BoolValue(expr.value)
 
-        is PathExprNode -> {
-            val target = resolveConstantPath(expr)
-            force(target)          // 递归；环在这里被发现
+            is PathExprNode -> {
+                val target = resolveConstantPath(expr)
+                force(target)          // 递归；环在这里被发现
+            }
+
+            is UnaryExprNode -> {
+                if (expr.op != UnOp.NEG) {
+                    throw SemanticError(expr.span, "expected a constant value")
+                }
+                // 传播排除：右操作数不带 expected
+                val operand = evaluate(expr.operand, expected = null) as? ConstValue.IntValue
+                    ?: throw SemanticError(expr.span, "expected a constant value")
+                if (!operand.type.signed) {
+                    throw SemanticError(expr.span, "negative forms require a signed integer type")
+                }
+                ConstValue.IntValue(operand.type, -operand.value)
+            }
+
+            else -> throw SemanticError(expr.span, "expected a constant value")
         }
 
-        is UnaryExprNode -> {
-            if (expr.op != UnOp.NEG) {
-                throw SemanticError(expr.span, "expected a constant value")
-            }
-            // 传播排除：右操作数不带 expected
-            val operand = evaluate(expr.operand, expected = null) as? ConstValue.IntValue
-                ?: throw SemanticError(expr.span, "expected a constant value")
-            if (!operand.type.signed) {
-                throw SemanticError(expr.span, "negative forms require a signed integer type")
-            }
-            ConstValue.IntValue(operand.type, -operand.value)
-        }
-
-        else -> throw SemanticError(expr.span, "expected a constant value")
+        // 常量表达式也是 ExprNode；类型同样写回，
+        // 这样数组长度 `[i32; N]`、repeat 长度 `[x; N]` 里的子表达式也有完整类型。
+        expr.type = value.type
+        return value
     }
 
     private fun literalType(expr: IntLitNode, expected: Type?): IntegerType =
