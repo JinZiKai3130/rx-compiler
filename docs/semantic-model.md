@@ -388,6 +388,28 @@ data class FieldAccess(
 
 `$` 在 LLVM 标识符中可用；若担心转义，也可用 `.`。规则集中在一个 `Mangler` 对象里，IR 不自己拼名字。
 
+#### 3.2.9 与 Rust 名字解析的对应
+
+Phase 2 对应 Rust 的 **名字解析 + 调用/字段目标解析**，大致相当于 `rustc_resolve` 与 `rustc_hir_typeck` 的“目标选择”部分：
+
+| Rx 侧 | Rust/rustc 侧 | 说明 |
+|---|---|---|
+| `PathBinding` | `rustc_resolve::Res` / `DefId` | `Res::Local`、`Res::Def(DefKind::Fn/Const/Struct, DefId)`、关联项 |
+| `PathBinding.AssociatedValue` | `Res::Def` + `assoc_item` | `S::N`、`Self::f` 解析到具体关联项 |
+| `CallTarget` | `TypeckResults::type_dependent_def_id` / callee resolution | 普通函数、内建函数、关联函数、构造器 |
+| `MethodTarget` | `rustc_hir_typeck::method::probe` 的结果 | 方法候选搜索 + self 形参选择 |
+| `FieldAccess.index` | `TypeckResults::field_indices` | 字段名 → 声明顺序下标 |
+| `StructLitNode → StructSymbol` | struct 路径解析到 `DefId` | `Self { ... }` 也能解析回具体 ADT |
+| `LetNode → LocalSymbol` | `Res::Local(HirId)` | 局部绑定身份（后续 Phase 3 再分配槽位） |
+
+不包含：
+
+- 借用检查 / 生命周期检查（`rustc_borrowck`）；
+- 方法体的 MIR 构建（`rustc_mir_build`）；
+- trait 解析的完整机制（Rx 只有四个内建 trait，derive 方法由 Phase 7 生成）。
+
+Phase 2 的产物可以理解为“**一个简化版的 `Res`/`TypeckResults` 目标表**”：IR 看到路径、调用、字段访问时，不需要再查作用域或字段名。
+
 ### 3.3 局部变量、身份与槽位
 
 #### 3.3.1 `LocalSymbol` 扩展
@@ -785,16 +807,35 @@ Phase 1 实际落地内容：
 
 > 说明：`--verify-model` 默认关闭，不影响 `SEMANTIC` 的 0/1 退出码契约；它只用于开发期自检。调用被调者 `PathExprNode` 是唯一不要求值类型的表达式位置，由 `callTargets` 表达语义。
 
-### Phase 2：名字绑定
+### Phase 2：名字绑定（已完成，2026-12-01）
 
-- [ ] `PathExprNode → PathBinding`。
-- [ ] `CallExprNode → CallTarget`。
-- [ ] `MethodCallExprNode → MethodTarget`（先记录目标，receiver adjustment 可以先留空/最简）。
-- [ ] `FieldExprNode → FieldAccess`。
-- [ ] `StructLitNode → StructSymbol`。
-- [ ] `LetNode → LocalSymbol`。
-- [ ] `FnNode → FunctionInfo`（Phase 0 已建立摘要；这里补 params/selfLocal/locals 的绑定）。
-- [ ] 验收：`ModelVerifier` 的绑定部分通过。
+- [x] `PathExprNode → PathBinding`（值位置、调用被调者、常量路径都覆盖）。
+- [x] `CallExprNode → CallTarget`。
+- [x] `MethodCallExprNode → MethodTarget`（目标已记录；receiver 调整链的 steps 留到 Phase 6）。
+- [x] `FieldExprNode → FieldAccess`（字段声明顺序下标）。
+- [x] `StructLitNode → StructSymbol`（包括 `Self { ... }`）。
+- [x] `LetNode → LocalSymbol`。
+- [ ] `FunctionInfo.params/selfLocal/locals`：Phase 0 已建立摘要，具体的局部符号登记留到 Phase 3。
+- [x] 验收：`ModelVerifier` 的绑定部分通过。
+
+Phase 2 实际落地内容：
+
+| 文件 | 作用 |
+|---|---|
+| `semantic/ExprChecker.kt` | 路径/调用/方法/字段/结构体字面量的绑定写入；`ResolvedCall` / `MethodResolution` 保留目标种类 |
+| `semantic/ConstEval.kt` | 常量路径（const 初值、数组长度、repeat 长度）也写 `PathBinding` |
+| `semantic/BodyChecker.kt` | `let` 创建 `LocalSymbol` 后写 `letBindings` |
+| `semantic/BindingTypes.kt` | 新增 `PathBinding.DerivedClone`、`MethodTarget.CloneFallback` |
+| `semantic/SemanticModel.kt` | 新增 `pathBindingOrNull` / `callTargetOrNull` / `methodTargetOrNull` / `fieldAccessOrNull` / `structLiteralOrNull` / `letBindingOrNull` |
+| `semantic/SemanticModelVerifier.kt` | 从“类型检查”扩展为“类型 + 名字绑定”检查 |
+
+验证结果（本地语料）：
+
+- `tests/official/semantic`：accept **69/69** 通过 model 验证，reject **167/167** 仍正常拒绝；
+- `tests/official/codegen`：**60/60** 通过 model 验证；
+- `make compiler` 通过。
+
+> 说明：`MethodTarget.adjustment.steps` 在 Phase 2 先留空；目标种类（inherent / derived / builtin / array len / clone fallback）已经正确，Phase 6 再补精确的 deref/autoref 链。`PathBinding` 对常量路径也适用，因为 `ConstEval` 同样是一个名字解析点。
 
 ### Phase 3：局部变量与槽位
 

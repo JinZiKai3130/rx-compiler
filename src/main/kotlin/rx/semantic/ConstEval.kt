@@ -11,6 +11,7 @@ import rx.ast.*
 class ConstEval(
     private val globals: Scope,
     private val resolveType: (TypeRefNode) -> Type,
+    private val model: ModelBuilder,
 ) {
     private enum class State { IN_PROGRESS, DONE }
 
@@ -148,9 +149,10 @@ class ConstEval(
         val segments = node.segments
 
         if (segments.size == 1) {
-            val symbol = globals.lookupValue(segments[0].name)
-            return symbol as? ConstantSymbol
+            val symbol = globals.lookupValue(segments[0].name) as? ConstantSymbol
                 ?: throw SemanticError(node.span, "constant path must resolve to a constant")
+            model.recordPathBinding(node, PathBinding.GlobalConstant(symbol))
+            return symbol
         }
 
         if (segments.size != 2) {
@@ -170,7 +172,9 @@ class ConstEval(
                 ?: throw SemanticError(node.span, "constant path must resolve to a constant")
         }
 
-        return owner.associatedValues[segments[1].name] as? ConstantSymbol
+        val target = owner.associatedValues[segments[1].name] as? ConstantSymbol
             ?: throw SemanticError(node.span, "constant path must resolve to a constant")
+        model.recordPathBinding(node, PathBinding.AssociatedValue(owner, target))
+        return target
     }
 }

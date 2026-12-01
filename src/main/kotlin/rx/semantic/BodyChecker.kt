@@ -163,14 +163,19 @@ class BodyChecker(private val ctx: SemanticContext) {
                 }
                 // 只读位置上的 `&mut` 不能被搬进新变量（只能重借用成 `&T`）
                 exprs.requireMovable(stmt.initializer, declared, initType, "let initializer")
-                ctx.currentScope.defineLocal(
-                    LocalSymbol(
-                        name = stmt.name,
-                        mutable = stmt.mutable,
-                        type = declared ?: initType,
-                        span = stmt.span,
-                    )
+
+                // 先建立 LocalSymbol，再登记到作用域和 model：
+                // - 作用域负责后续 PathExprNode 的名字解析；
+                // - model.letBindings 负责让 IR 从 LetNode 直接找到这个绑定。
+                val local = LocalSymbol(
+                    name = stmt.name,
+                    mutable = stmt.mutable,
+                    type = declared ?: initType,
+                    span = stmt.span,
                 )
+                ctx.currentScope.defineLocal(local)
+                ctx.model.recordLetBinding(stmt, local)
+
                 // 初始化器发散（如 `let x = loop {};`）会让后面的语句不可达。
                 return initType == NeverType || stmt.initializer.diverges
             }

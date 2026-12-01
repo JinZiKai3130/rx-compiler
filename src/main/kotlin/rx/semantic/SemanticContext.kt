@@ -31,7 +31,7 @@ class SemanticContext(
     /** 阶段 8：活跃循环栈（最内层在末尾）；`break` / `continue` 的归属与 `loop` 定型靠它。 */
     val loopStack: ArrayDeque<LoopContext> = ArrayDeque()
 
-    val constEval: ConstEval by lazy { ConstEval(globals, ::resolveType) }
+    val constEval: ConstEval by lazy { ConstEval(globals, ::resolveType, model) }
 
     // ------------------------------------------------------------------
     // 类型解析：源码写法（TypeRefNode）→ 内部类型（Type）

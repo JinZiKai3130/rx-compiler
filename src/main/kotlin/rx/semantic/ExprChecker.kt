@@ -584,6 +584,8 @@ class ExprChecker(
         val base = checkPlace(node.receiver)          // ← 权限在这一行接到链上
         val (containerType, container) = containerPlace(base, node.receiver.type!!)
 
+        // 解析字段归属与类型；owner 保留下来写 FieldAccess。
+        var fieldOwner: StructSymbol? = null
         val fieldType = when (containerType) {
             UnknownType -> UnknownType
             is StructType -> {
@@ -592,6 +594,7 @@ class ExprChecker(
                         node.span,
                         "unresolved struct type '${containerType.name}'",
                     )
+                fieldOwner = owner
                 owner.fields[node.name]
                     ?: throw SemanticError(
                         node.span,
@@ -603,6 +606,13 @@ class ExprChecker(
         }
 
         node.type = fieldType
+
+        // 字段名 → 声明顺序下标，IR 不再按名字查字段。
+        fieldOwner?.let { owner ->
+            val index = owner.fields.keys.indexOf(node.name)
+            ctx.model.recordFieldAccess(node, FieldAccess(owner, index, fieldType))
+        }
+
         if (containerType == UnknownType) return unknownPlace()
 
         // 字段是拥有权下移的投影：可写性照抄容器，毒化状态也不变
@@ -676,9 +686,29 @@ class ExprChecker(
         }
 
         return when (symbol) {
-            is LocalSymbol -> symbol.type
-            is ConstantSymbol -> ctx.resolveType(symbol.node.type)
-            else -> UnknownType      // 函数 / 内建函数作值：批次 D 才有意义
+            is LocalSymbol -> {
+                ctx.model.recordPathBinding(node, PathBinding.LocalValue(symbol))
+                symbol.type
+            }
+
+            is ConstantSymbol -> {
+                ctx.model.recordPathBinding(node, PathBinding.GlobalConstant(symbol))
+                ctx.resolveType(symbol.node.type)
+            }
+
+            is FunctionSymbol -> {
+                // 函数不是一等值；这里记录绑定，类型仍然是 ?，
+                // 由 Phase 8 的“函数作值应报错”收紧。
+                ctx.model.recordPathBinding(node, PathBinding.GlobalFunction(symbol))
+                UnknownType
+            }
+
+            is BuiltinFunctionSymbol -> {
+                ctx.model.recordPathBinding(node, PathBinding.BuiltinFunction(symbol))
+                UnknownType
+            }
+
+            else -> UnknownType
         }
     }
 
@@ -775,7 +805,30 @@ class ExprChecker(
 
     private fun checkMultiSegmentPath(node: PathExprNode): Type {
         val owner = resolvePathOwner(node)
-        val member = owner?.associatedValues?.get(node.segments.last().name)
+        val name = node.segments.last().name
+
+        // owner == null：第一段是内建类型（Box / Vec）。
+        // 这里只给作为“值”出现的路径记账；真正的调用目标在 resolveCallTarget 里。
+        if (owner == null) {
+            val first = node.segments.first()
+            val kind = (ctx.globals.lookupType(first.name) as? BuiltinTypeSymbol)?.kind
+            if (kind == BuiltinTypeKind.BOX || kind == BuiltinTypeKind.VEC) {
+                val element = first.genericArgs.firstOrNull()?.let { ctx.resolveType(it) }
+                ctx.model.recordPathBinding(
+                    node,
+                    PathBinding.BuiltinContainer(kind, element, name),
+                )
+            }
+            return UnknownType
+        }
+
+        val member = owner.associatedValues[name]
+        if (member != null) {
+            ctx.model.recordPathBinding(node, PathBinding.AssociatedValue(owner, member))
+        } else if (derivedMethodSignature(owner, name) != null) {
+            ctx.model.recordPathBinding(node, PathBinding.DerivedClone(owner))
+        }
+
         return when (member) {
             is ConstantSymbol -> ctx.resolveType(member.node.type)
             else -> UnknownType      // 关联函数作值 / 内建构造器：批次 D
@@ -796,14 +849,23 @@ class ExprChecker(
             throw SemanticError(callee.span, "empty path")
         }
 
-        val signature = resolveCallTarget(callee)
-        if (signature == null) {                           // 尚未支持的目标：保持 ?
+        val resolved = resolveCallTarget(callee)
+        if (resolved == null) {                            // 尚未支持的目标：保持 ?
             for (arg in node.args) check(arg)
             return UnknownType
         }
-        checkArguments(node.args, signature, callee.span, describePath(callee))
-        return signature.returnType
+
+        // 调用目标与路径绑定都记下来：IR 不需要再查作用域/关联项表。
+        ctx.model.recordCallTarget(node, resolved.target)
+        checkArguments(node.args, resolved.signature, callee.span, describePath(callee))
+        return resolved.signature.returnType
     }
+
+    /** resolveCallTarget 的产物：调用签名 + 语义目标（二者一起记录进 model）。 */
+    private data class ResolvedCall(
+        val signature: FunctionSignature,
+        val target: CallTarget,
+    )
     
 
     /**
@@ -815,22 +877,31 @@ class ExprChecker(
      * self 由调用者显式传第一个实参，不做 autoref/autoderef，所以这里把
      * self 的类型前插到形参表，而不是拒绝。
      */
-    private fun resolveCallTarget(callee: PathExprNode): FunctionSignature? {
+    private fun resolveCallTarget(callee: PathExprNode): ResolvedCall? {
         // ---- 单段：普通函数 / 内建函数 ----
         if (callee.segments.size == 1) {
             val segment = callee.segments[0]
             if (segment.genericArgs.isNotEmpty()) {
                 throw SemanticError(callee.span, "functions and values have no type parameters")
             }
-            
+
             val symbol = ctx.currentScope.lookupValue(segment.name)
             return when (symbol) {
                 null -> throw SemanticError(callee.span, "unresolved value '${segment.name}'")
-                is FunctionSymbol ->
-                    symbol.signature
+
+                is FunctionSymbol -> {
+                    val signature = symbol.signature
                         ?: throw SemanticError(callee.span, "function '${segment.name}' has no signature")
-                is BuiltinFunctionSymbol ->
-                    FunctionSignature(symbol.paramTypes, symbol.returnType, null)
+                    ctx.model.recordPathBinding(callee, PathBinding.GlobalFunction(symbol))
+                    ResolvedCall(signature, CallTarget.UserFunction(symbol, signature))
+                }
+
+                is BuiltinFunctionSymbol -> {
+                    val signature = FunctionSignature(symbol.paramTypes, symbol.returnType, null)
+                    ctx.model.recordPathBinding(callee, PathBinding.BuiltinFunction(symbol))
+                    ResolvedCall(signature, CallTarget.BuiltinFunction(symbol))
+                }
+
                 else -> throw SemanticError(callee.span, "'${segment.name}' is not callable")
             }
         }
@@ -842,22 +913,38 @@ class ExprChecker(
 
         if (owner == null) {                               // Box / Vec 等内建类型
             val kind = (ctx.globals.lookupType(first.name) as? BuiltinTypeSymbol)?.kind
-            val element = first.genericArgs.firstOrNull()
-                ?.let { ctx.resolveType(it) } ?: UnknownType   // 缺省 → ?
+                ?: throw SemanticError(
+                    callee.span,
+                    "primitive type '${first.name}' has no associated items",
+                )
+
+            val element = first.genericArgs.firstOrNull()?.let { ctx.resolveType(it) }
             val selfType = when (kind) {
-                BuiltinTypeKind.BOX -> BoxType(element)
-                BuiltinTypeKind.VEC -> VecType(element)
+                BuiltinTypeKind.BOX -> BoxType(element ?: UnknownType)
+                BuiltinTypeKind.VEC -> VecType(element ?: UnknownType)
                 else -> throw SemanticError(
                     callee.span,
                     "primitive type '${first.name}' has no associated items",
                 )
             }
+
             // new / clone / len / push / remove 共用一张内建方法表
             val signature = Builtins.builtinMethodSignature(selfType, name)
                 ?: return null
             // 容器的 clone 要求元素 Clone（空容器也一样）
             if (name == "clone") requireCloneable(selfType, callee.span)
-            return withExplicitSelf(signature, selfType)
+
+            // 显式 self 的 UFCS 调用：Vec::<T>::push(&mut v, x) 之类。
+            val explicitSelf = signature.selfParam != null
+            val effective = withExplicitSelf(signature, selfType)
+            ctx.model.recordPathBinding(
+                callee,
+                PathBinding.BuiltinContainer(kind, element, name),
+            )
+            return ResolvedCall(
+                effective,
+                CallTarget.BuiltinContainer(selfType, name, effective, explicitSelf),
+            )
         }
 
         val ownerType = StructType(owner.name, owner.node)
@@ -869,15 +956,24 @@ class ExprChecker(
                     callee.span,
                     "no associated item '$name' in '${owner.name}'",
                 )
-            return withExplicitSelf(derived, ownerType)
+            val effective = withExplicitSelf(derived, ownerType)
+            ctx.model.recordPathBinding(callee, PathBinding.DerivedClone(owner))
+            return ResolvedCall(effective, CallTarget.DerivedClone(owner, effective))
         }
 
         return when (member) {
-            is FunctionSymbol -> withExplicitSelf(
-                member.signature
-                    ?: throw SemanticError(callee.span, "'$name' has no signature"),
-                ownerType,
-            )
+            is FunctionSymbol -> {
+                val original = member.signature
+                    ?: throw SemanticError(callee.span, "'$name' has no signature")
+                val explicitSelf = original.selfParam != null
+                val effective = withExplicitSelf(original, ownerType)
+                ctx.model.recordPathBinding(callee, PathBinding.AssociatedValue(owner, member))
+                ResolvedCall(
+                    effective,
+                    CallTarget.AssociatedFunction(owner, member, effective, explicitSelf),
+                )
+            }
+
             else -> throw SemanticError(callee.span, "'$name' is not callable")
         }
     }
@@ -995,11 +1091,12 @@ class ExprChecker(
         val place = checkPlace(node.receiver)
         val receiverType = node.receiver.type!!
 
-        val signature = resolveMethod(receiverType, node.name.name, node.span)
+        val resolution = resolveMethod(receiverType, node.name.name, node.span)
             ?: run {
                 for (arg in node.args) check(arg)        // 脚手架：只检查实参
                 return UnknownType
             }
+        val signature = resolution.signature
 
         val selfParam = signature.selfParam
             ?: throw SemanticError(node.span, "'${node.name.name}' is not a method")
@@ -1013,31 +1110,113 @@ class ExprChecker(
             )
         }
 
+        // Phase 2 先记录“目标是谁”；精确的 deref/autoref 链由 Phase 6 补。
+        val adjustment = ReceiverAdjustment(
+            sourceType = receiverType,
+            targetSelfType = resolution.selfType,
+            steps = emptyList(),
+        )
+        ctx.model.recordMethodTarget(node, resolution.toTarget(adjustment))
+
         checkArguments(node.args, signature, node.span, "method '${node.name.name}'")
         return signature.returnType
     }
+
+    /**
+     * 点调用解析出的方法目标。
+     * [selfType] 是 self 形参对应的类型（`S` / `&S` / `&mut S` 的底层类型），
+     * 供 Phase 6 生成 receiver adjustment。
+     */
+    private sealed interface MethodResolution {
+        val signature: FunctionSignature
+        val selfType: Type
+
+        data class Inherent(
+            val owner: StructSymbol,
+            val symbol: FunctionSymbol,
+            override val signature: FunctionSignature,
+        ) : MethodResolution {
+            override val selfType: Type get() = StructType(owner.name, owner.node)
+        }
+
+        data class DerivedClone(
+            val owner: StructSymbol,
+            override val signature: FunctionSignature,
+        ) : MethodResolution {
+            override val selfType: Type get() = StructType(owner.name, owner.node)
+        }
+
+        data class Builtin(
+            val containerType: Type,
+            val method: String,
+            override val signature: FunctionSignature,
+        ) : MethodResolution {
+            override val selfType: Type get() = containerType
+        }
+
+        data class ArrayLen(
+            val arrayType: ArrayType,
+            override val signature: FunctionSignature,
+        ) : MethodResolution {
+            override val selfType: Type get() = arrayType
+        }
+
+        data class CloneFallback(
+            val receiverType: Type,
+            override val signature: FunctionSignature,
+        ) : MethodResolution {
+            override val selfType: Type get() = receiverType
+        }
+    }
+
+    private fun MethodResolution.toTarget(adjustment: ReceiverAdjustment): MethodTarget =
+        when (this) {
+            is MethodResolution.Inherent ->
+                MethodTarget.Inherent(owner, symbol, signature, adjustment)
+
+            is MethodResolution.DerivedClone ->
+                MethodTarget.DerivedClone(owner, signature, adjustment)
+
+            is MethodResolution.Builtin ->
+                MethodTarget.Builtin(containerType, method, signature, adjustment)
+
+            is MethodResolution.ArrayLen ->
+                MethodTarget.ArrayLen(adjustment)
+
+            is MethodResolution.CloneFallback ->
+                MethodTarget.CloneFallback(receiverType, signature, adjustment)
+        }
 
     private fun resolveMethod(
         receiverType: Type,
         name: String,
         span: Span,
-    ): FunctionSignature? {
+    ): MethodResolution? {
         var current: Type = receiverType
         var sharedRef: RefType? = null       // 走过的共享引用，clone 兜底要用
 
         while (true) {
             when (current) {
                 UnknownType -> return null                       // 脚手架：整体 ?
+
                 is RefType -> {
                     if (!current.mutable) sharedRef = current
                     current = current.inner                      // autoref 的 deref 部分
                 }
+
                 is StructType -> {
                     val owner = ctx.globals.lookupType(current.name) as? StructSymbol
                         ?: return null
-                    structMethodSignature(owner, name, span)?.let { return it }
+                    structMethodLookup(owner, name, span)?.let { lookup ->
+                        return if (lookup.symbol != null) {
+                            MethodResolution.Inherent(owner, lookup.symbol, lookup.signature)
+                        } else {
+                            MethodResolution.DerivedClone(owner, lookup.signature)
+                        }
+                    }
                     break                                        // 没找到 → 走 clone 兜底
                 }
+
                 is VecType, is BoxType -> {
                     val found = Builtins.builtinMethodSignature(current, name)
                     if (found != null) {
@@ -1046,7 +1225,7 @@ class ExprChecker(
                         }
                         // 容器的 clone 要求元素 Clone（空容器也一样）
                         if (name == "clone") requireCloneable(current, span)
-                        return found
+                        return MethodResolution.Builtin(current, name, found)
                     }
                     if (current is BoxType) {
                         current = current.element                // Box 可以再解一层
@@ -1054,13 +1233,16 @@ class ExprChecker(
                         break                                    // Vec 不可解引用
                     }
                 }
+
                 is ArrayType -> {
                     // 数组只有 len（元素能力检查留给批次 F）
                     if (name == "len") {
-                        return FunctionSignature(emptyList(), UsizeType, SHARED_SELF)
+                        val signature = FunctionSignature(emptyList(), UsizeType, SHARED_SELF)
+                        return MethodResolution.ArrayLen(current, signature)
                     }
                     break
                 }
+
                 else -> break
             }
         }
@@ -1069,10 +1251,18 @@ class ExprChecker(
         if (name == "clone") {
             if (current is IntegerType || current == BoolType || current is ArrayType) {
                 requireCloneable(current, span)          // 数组要求元素 Clone
-                return FunctionSignature(emptyList(), current, SHARED_SELF)
+                return MethodResolution.CloneFallback(
+                    current,
+                    FunctionSignature(emptyList(), current, SHARED_SELF),
+                )
             }
             // 引用复制：被指向的类型可不可 clone 与此无关，直接豁免能力检查
-            sharedRef?.let { return FunctionSignature(emptyList(), it, SHARED_SELF) }
+            sharedRef?.let {
+                return MethodResolution.CloneFallback(
+                    it,
+                    FunctionSignature(emptyList(), it, SHARED_SELF),
+                )
+            }
         }
         throw SemanticError(span, "type '$receiverType' has no method '$name'")
     }
@@ -1087,11 +1277,17 @@ class ExprChecker(
         }
     }
 
-    private fun structMethodSignature(
+    /** struct 上的点调用查找结果；[symbol] 为 null 表示 derive 生成的方法。 */
+    private data class StructMethodLookup(
+        val signature: FunctionSignature,
+        val symbol: FunctionSymbol?,
+    )
+
+    private fun structMethodLookup(
         owner: StructSymbol,
         name: String,
         span: Span,
-    ): FunctionSignature? {
+    ): StructMethodLookup? {
         val member = owner.associatedValues[name]
         val signature = when (member) {
             is FunctionSymbol -> member.signature ?: return null
@@ -1101,7 +1297,11 @@ class ExprChecker(
         if (signature.selfParam == null) {
             throw SemanticError(span, "'$name' is not a method")          // 关联函数不能点调用
         }
-        return signature
+        val symbol = when (member) {
+            is FunctionSymbol -> member
+            else -> null                                                  // derive 生成
+        }
+        return StructMethodLookup(signature, symbol)
     }
 
     private fun hasMutableAccess(type: Type, place: Place?): Boolean {
@@ -1160,6 +1360,9 @@ class ExprChecker(
             )
         }
 
+        // `path.last()` 可能是 `Self`，语义结束后无法再从上下文推回 struct；
+        // 这里把解析结果保存给 IR。
+        ctx.model.recordStructLiteral(node, symbol)
         return StructType(symbol.name, symbol.node)
     }
 

@@ -25,6 +25,12 @@ sealed interface PathBinding {
     data class AssociatedValue(val owner: StructSymbol, val symbol: Symbol) : PathBinding
 
     /**
+     * derive 生成的 `clone` 没有源码里的 FunctionSymbol，
+     * 用 owner 表示“这是某个 struct 的派生方法”。
+     */
+    data class DerivedClone(val owner: StructSymbol) : PathBinding
+
+    /**
      * 内建容器路径：`Box::<T>::new` / `Vec::<T>::len`。
      * [element] 是显式写出的元素类型；缺省时为 null（规范里属于 UB 路径）。
      */
@@ -76,6 +82,9 @@ sealed interface CallTarget {
  *
  * [adjustment] 记录“从 receiver 表达式到 self 形参”的过程：
  * 解引用几层、是否需要 autoref。IR 直接按 steps 生成取地址/加载指令。
+ *
+ * Phase 2 只保证“目标是谁”正确；`adjustment.steps` 先在 Phase 2 留空，
+ * 精确的 deref/autoref 链由 Phase 6（place/coercion）补全。
  */
 sealed interface MethodTarget {
     data class Inherent(
@@ -99,6 +108,16 @@ sealed interface MethodTarget {
     ) : MethodTarget
 
     data class ArrayLen(
+        val adjustment: ReceiverAdjustment,
+    ) : MethodTarget
+
+    /**
+     * 标量 / 数组 / 共享引用的 `.clone()` 兜底：
+     * 没有源码方法，也没有 derive，只是复制值。
+     */
+    data class CloneFallback(
+        val receiverType: Type,
+        val signature: FunctionSignature,
         val adjustment: ReceiverAdjustment,
     ) : MethodTarget
 }

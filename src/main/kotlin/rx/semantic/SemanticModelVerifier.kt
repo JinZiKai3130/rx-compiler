@@ -3,18 +3,23 @@ package rx.semantic
 import rx.ast.*
 
 /**
- * Phase 1：检查 `SemanticModel` 里“类型”相关的不变式是否完整。
+ * 检查 `SemanticModel` 的不变式是否完整。
  *
- * 这里只做**类型**检查，不做名字绑定/槽位/布局检查（那些属于后续 Phase）。
- * 它回答三个问题：
- *
+ * Phase 1 负责“类型”：
  * 1. 每个 `TypeRefNode`（字段/参数/返回/let/cast/数组元素/泛型实参）是否都有解析结果？
  * 2. 每个解析结果是否是具体类型（不能残留 [UnknownType]）？
  * 3. 每个产生值的表达式是否都有具体类型？
  *
+ * Phase 2 负责“名字绑定”：
+ * 4. 每个 `PathExprNode` 是否有 [PathBinding]？
+ * 5. 每个 `CallExprNode` / `MethodCallExprNode` 是否有目标？
+ * 6. 每个 `FieldExprNode` 是否有字段下标，且下标与声明顺序一致？
+ * 7. 每个 `StructLitNode` 是否解析到了 `StructSymbol`？
+ * 8. 每个 `LetNode` 是否登记了 `LocalSymbol`？
+ *
  * 两个例外：
  * - `CallExprNode.callee` 是“被调者 Path”，不是值位置；它的语义由调用目标表达，
- *   所以不要求 `callee.type`；
+ *   所以不要求 `callee.type`（但 Phase 2 仍要求它有 PathBinding）；
  * - 常量表达式（`ConstNode.value`、数组长度、repeat 长度）由 [ConstEval] 填写类型，
  *   它们仍然要满足“有具体类型”。
  *
@@ -73,6 +78,9 @@ object SemanticModelVerifier {
                 is LetNode -> {
                     stmt.declaredType?.let(::checkTypeRef)
                     checkExpr(stmt.initializer)
+                    if (model.letBindingOrNull(stmt) == null) {
+                        issue(stmt.span, "let binding has no local symbol")
+                    }
                 }
 
                 is ExprStmtNode -> checkExpr(stmt.expr)
@@ -100,6 +108,9 @@ object SemanticModelVerifier {
                     expr.segments.forEach { segment ->
                         segment.genericArgs.forEach(::checkTypeRef)
                     }
+                    if (model.pathBindingOrNull(expr) == null) {
+                        issue(expr.span, "path has no binding")
+                    }
                 }
 
                 is BlockExprNode -> {
@@ -124,15 +135,41 @@ object SemanticModelVerifier {
                     // 被调者不是值位置；调用目标由 callTargets 表达。
                     checkExpr(expr.callee, valuePosition = false)
                     expr.args.forEach { checkExpr(it) }
+                    if (model.callTargetOrNull(expr) == null) {
+                        issue(expr.span, "call has no target")
+                    }
                 }
 
                 is MethodCallExprNode -> {
                     checkExpr(expr.receiver)
                     expr.name.genericArgs.forEach(::checkTypeRef)
                     expr.args.forEach { checkExpr(it) }
+                    if (model.methodTargetOrNull(expr) == null) {
+                        issue(expr.span, "method call has no target")
+                    }
                 }
 
-                is FieldExprNode -> checkExpr(expr.receiver)
+                is FieldExprNode -> {
+                    checkExpr(expr.receiver)
+                    val access = model.fieldAccessOrNull(expr)
+                    if (access == null) {
+                        issue(expr.span, "field access has no resolved field")
+                    } else {
+                        val expected = access.owner.fields.keys.indexOf(expr.name)
+                        if (expected < 0) {
+                            issue(
+                                expr.span,
+                                "struct '${access.owner.name}' has no field '${expr.name}'",
+                            )
+                        } else if (expected != access.index) {
+                            issue(
+                                expr.span,
+                                "field '${expr.name}' index mismatch: " +
+                                    "recorded ${access.index}, expected $expected",
+                            )
+                        }
+                    }
+                }
 
                 is IndexExprNode -> {
                     checkExpr(expr.receiver)
@@ -171,7 +208,12 @@ object SemanticModelVerifier {
                     }
                 }
 
-                is StructLitNode -> expr.fields.forEach { checkExpr(it.value) }
+                is StructLitNode -> {
+                    expr.fields.forEach { checkExpr(it.value) }
+                    if (model.structLiteralOrNull(expr) == null) {
+                        issue(expr.span, "struct literal has no resolved struct")
+                    }
+                }
 
                 else -> issue(expr.span, "unhandled expression ${expr::class.simpleName}")
             }

@@ -43,27 +43,49 @@ class SemanticModel internal constructor(
 
     /** 取路径表达式的名字绑定。 */
     fun bindingOf(path: PathExprNode): PathBinding =
-        tables.pathBindings[path] ?: error("SemanticModel: path at ${path.span} has no binding")
+        pathBindingOrNull(path) ?: error("SemanticModel: path at ${path.span} has no binding")
+
+    /** 取路径表达式的名字绑定；未绑定时返回 null（供 verifier/调试使用）。 */
+    fun pathBindingOrNull(path: PathExprNode): PathBinding? = tables.pathBindings[path]
 
     /** 取调用表达式的目标。 */
     fun callTargetOf(call: CallExprNode): CallTarget =
-        tables.callTargets[call] ?: error("SemanticModel: call at ${call.span} has no target")
+        callTargetOrNull(call) ?: error("SemanticModel: call at ${call.span} has no target")
+
+    /** 取调用目标；未解析时返回 null。 */
+    fun callTargetOrNull(call: CallExprNode): CallTarget? = tables.callTargets[call]
 
     /** 取方法调用的目标与 receiver 调整链。 */
     fun methodTargetOf(call: MethodCallExprNode): MethodTarget =
-        tables.methodTargets[call] ?: error("SemanticModel: method call at ${call.span} has no target")
+        methodTargetOrNull(call)
+            ?: error("SemanticModel: method call at ${call.span} has no target")
+
+    /** 取方法目标；未解析时返回 null。 */
+    fun methodTargetOrNull(call: MethodCallExprNode): MethodTarget? = tables.methodTargets[call]
 
     /** 取字段访问的字段下标/类型。 */
     fun fieldOf(field: FieldExprNode): FieldAccess =
-        tables.fieldAccesses[field] ?: error("SemanticModel: field access at ${field.span} is unresolved")
+        fieldAccessOrNull(field)
+            ?: error("SemanticModel: field access at ${field.span} is unresolved")
+
+    /** 取字段访问结果；未解析时返回 null。 */
+    fun fieldAccessOrNull(field: FieldExprNode): FieldAccess? = tables.fieldAccesses[field]
 
     /** 取结构体字面量解析到的 struct。 */
     fun structOf(lit: StructLitNode): StructSymbol =
-        tables.structLiterals[lit] ?: error("SemanticModel: struct literal at ${lit.span} is unresolved")
+        structLiteralOrNull(lit)
+            ?: error("SemanticModel: struct literal at ${lit.span} is unresolved")
+
+    /** 取结构体字面量目标；未解析时返回 null。 */
+    fun structLiteralOrNull(lit: StructLitNode): StructSymbol? = tables.structLiterals[lit]
 
     /** 取 `let` 绑定的局部符号。 */
     fun localOf(let: LetNode): LocalSymbol =
-        tables.letBindings[let] ?: error("SemanticModel: let binding at ${let.span} has no local symbol")
+        letBindingOrNull(let)
+            ?: error("SemanticModel: let binding at ${let.span} has no local symbol")
+
+    /** 取 `let` 的局部符号；未登记时返回 null。 */
+    fun letBindingOrNull(let: LetNode): LocalSymbol? = tables.letBindings[let]
 
     /** 取循环信息（`LoopExprNode` / `WhileExprNode`）。 */
     fun loopOf(node: ExprNode): LoopInfo =
