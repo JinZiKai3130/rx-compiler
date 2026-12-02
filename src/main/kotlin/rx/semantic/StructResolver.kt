@@ -9,7 +9,8 @@ import rx.ast.*
  * 字段里可以写 `Self` / `Vec<Self>`——解析期间把 [SemanticContext.currentSelfType]
  * 指向当前结构体。
  *
- * 本阶段只建立字段表：递归布局/有限大小留给阶段 7，字段访问留给阶段 8。
+ * 本阶段只建立字段表：递归布局/有限大小留给阶段 7，字节布局留给阶段 8，
+ * 字段访问留给阶段 9。
  */
 class StructResolver(private val ctx: SemanticContext) {
 

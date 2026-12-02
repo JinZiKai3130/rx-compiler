@@ -9,10 +9,10 @@ import rx.ast.*
  * - [globals]：全局作用域（阶段 1 收集，阶段 2 挂关联项，之后只读）；
  * - [model]：语义产物的写入入口；各阶段通过 `recordXxx` 把结果保存到侧表，
  *   分析结束后由 [SemanticAnalyzer] 构造成只读的 [SemanticModel]；
- * - [currentSelfType]：当前 `Self` 指向的 struct（阶段 5/6/8 用 save/restore 维护）；
- * - [currentScope] / [currentHasSelfParam]：函数体检查的局部状态（阶段 8）；
- * - [constEval]：常量求值器（阶段 4 调用；阶段 5/8 求长度时也会用到）；
- * - [resolveType]：`TypeRefNode` → 内部 `Type` 的唯一入口（阶段 2/5/6/8 共用）。
+ * - [currentSelfType]：当前 `Self` 指向的 struct（阶段 5/6/9 用 save/restore 维护）；
+ * - [currentScope] / [currentHasSelfParam]：函数体检查的局部状态（阶段 9）；
+ * - [constEval]：常量求值器（阶段 4 调用；阶段 5/9 求长度时也会用到）；
+ * - [resolveType]：`TypeRefNode` → 内部 `Type` 的唯一入口（阶段 2/5/6/9 共用）。
  */
 class SemanticContext(
     val model: ModelBuilder,
@@ -25,10 +25,10 @@ class SemanticContext(
     /** 当前是否在带 self 参数的方法里；顶层函数为 false。 */
     var currentHasSelfParam: Boolean = false
 
-    /** 阶段 8：当前函数的返回类型（`return` 检查用）；顶层函数为 `()`。 */
+    /** 阶段 9：当前函数的返回类型（`return` 检查用）；顶层函数为 `()`。 */
     var currentReturnType: Type = UnitType
 
-    /** 阶段 8：活跃循环栈（最内层在末尾）；`break` / `continue` 的归属与 `loop` 定型靠它。 */
+    /** 阶段 9：活跃循环栈（最内层在末尾）；`break` / `continue` 的归属与 `loop` 定型靠它。 */
     val loopStack: ArrayDeque<LoopContext> = ArrayDeque()
 
     val constEval: ConstEval by lazy { ConstEval(globals, ::resolveType, model) }
@@ -131,7 +131,7 @@ class SemanticContext(
 }
 
 /**
- * 一个活跃的循环（阶段 8）。
+ * 一个活跃的循环（阶段 9）。
  *
  * - [acceptsValue] = true 表示 `loop`（可以 `break value` 并用载荷定型）；`while` 为 false。
  * - [expected] 来自外层目标类型（如 `let x: u32 = loop { ... }`），用来检查 break 载荷。

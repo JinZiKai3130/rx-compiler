@@ -17,10 +17,11 @@ import java.util.LinkedHashMap
  * - 查询方法在表项缺失时直接抛错：accepted program 的 model 必须是完整的，
  *   缺失说明语义阶段漏填，而不是 IR 该猜的东西。
  *
- * Phase 0–3 已建立：
+ * Phase 0–4 已建立：
  * - [structs] / [functions] / [constants] 按声明顺序的摘要；
- * - 类型侧表（`typeRefs`）、名字绑定侧表、局部变量表（id/owner/slot）。
- * 布局、控制流、place、derive 等侧表会在后续 Phase 填充；
+ * - 类型侧表（`typeRefs`）、名字绑定侧表、局部变量表（id/owner/slot）；
+ * - 常量值侧表（`constValues`）与结构体字节布局（`StructInfo.layout`）。
+ * 控制流、place、derive 等侧表会在后续 Phase 填充；
  * 在此之前，IR 还不应该消费完整 model 的对应部分。
  */
 class SemanticModel internal constructor(
@@ -109,9 +110,12 @@ class SemanticModel internal constructor(
     /** 语句之后是否不可达；未记录时按 false 处理。 */
     fun diverges(stmt: StmtNode): Boolean = tables.stmtDiverges[stmt] ?: false
 
+    /** 常量的求值结果；未求值时返回 null（供 verifier/调试使用）。 */
+    fun constValueOrNull(symbol: ConstantSymbol): ConstValue? = tables.constValues[symbol]
+
     /** 常量的求值结果。 */
     fun constValue(symbol: ConstantSymbol): ConstValue =
-        tables.constValues[symbol]
+        constValueOrNull(symbol)
             ?: error("SemanticModel: constant '${symbol.name}' has no evaluated value")
 
     /** derive 生成的方法计划；没有生成时返回 null。 */
@@ -130,6 +134,11 @@ class SemanticModel internal constructor(
     fun structInfoOf(symbol: StructSymbol): StructInfo =
         tables.structBySymbol[symbol]
             ?: error("SemanticModel: struct '${symbol.name}' has no semantic info")
+
+    /** 结构体的字节布局；accepted program 中一定存在。 */
+    fun layoutOf(symbol: StructSymbol): StructLayout =
+        structInfoOf(symbol).layout
+            ?: error("SemanticModel: struct '${symbol.name}' has no layout")
 
     /** 由 `ConstantSymbol` 反查常量摘要。 */
     fun constantOf(symbol: ConstantSymbol): ConstantInfo =
@@ -174,8 +183,9 @@ internal class Tables {
     val places = IdentityHashMap<ExprNode, PlaceInfo>()
     val adjustments = IdentityHashMap<ExprNode, TypeAdjustment>()
 
-    // ---- 常量 / derive ----
+    // ---- 常量 / 布局 / derive ----
     val constValues = HashMap<ConstantSymbol, ConstValue>()
+    val structLayouts = HashMap<StructSymbol, StructLayout>()
     val derivedMethods = HashMap<DeriveKey, DerivedMethodInfo>()
 
     // ---- 声明摘要 ----
@@ -279,9 +289,14 @@ class ModelBuilder {
     fun recordAdjustment(expr: ExprNode, adjustment: TypeAdjustment) =
         record(tables.adjustments, expr, adjustment, "type adjustment")
 
-    // ---- 常量 / derive ----
+    // ---- 常量 / 布局 / derive ----
     fun recordConstValue(symbol: ConstantSymbol, value: ConstValue) =
         record(tables.constValues, symbol, value, "constant value")
+
+    fun recordStructLayout(symbol: StructSymbol, layout: StructLayout) =
+        record(tables.structLayouts, symbol, layout, "struct layout")
+
+    fun structLayoutOf(symbol: StructSymbol): StructLayout? = tables.structLayouts[symbol]
 
     fun recordDerivedMethod(owner: StructSymbol, trait: Derive, info: DerivedMethodInfo) =
         record(tables.derivedMethods, DeriveKey(owner, trait), info, "derived method")
@@ -289,10 +304,10 @@ class ModelBuilder {
     /**·
      * 构造只读 model。
      *
-     * Phase 0 只建立“声明摘要”：
-     * - struct：symbol + 字段名→下标（布局留给 Phase 4）；
+     * Phase 4 起声明摘要完整：
+     * - struct：symbol + 字段名→下标 + 字节布局（[LayoutPass] 已跑过）；
      * - function：symbol + node + owner + mangled name + 已有签名 + 局部表；
-     * - constant：symbol + owner + 已求值结果（ConstEval 已经在阶段 4 跑过）。
+     * - constant：symbol + owner + 声明类型 + 已求值结果（ConstEval 已跑过）。
      *
      * 遍历顺序就是 `crate.items` / `impl.items` 的声明顺序，保证 model 的列表稳定。
      */
@@ -307,7 +322,7 @@ class ModelBuilder {
             for ((index, field) in node.fields.withIndex()) {
                 fieldIndex[field.name] = index
             }
-            val info = StructInfo(symbol, fieldIndex)
+            val info = StructInfo(symbol, fieldIndex, structLayoutOf(symbol))
             structs += info
             record(tables.structBySymbol, symbol, info, "struct info")
         }
@@ -342,7 +357,7 @@ class ModelBuilder {
 
             val value = constEval.evaluatedValue(symbol)
             if (value != null) recordConstValue(symbol, value)
-            val info = ConstantInfo(symbol, owner, value)
+            val info = ConstantInfo(symbol, owner, constEval.declaredTypeOf(symbol), value)
             constants += info
             record(tables.constantBySymbol, symbol, info, "constant info")
         }

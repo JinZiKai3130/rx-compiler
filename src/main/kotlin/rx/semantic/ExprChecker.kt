@@ -3,7 +3,7 @@ package rx.semantic
 import rx.ast.*
 
 /**
- * 阶段 8（二）：表达式检查。
+ * 阶段 9（二）：表达式检查。
  *
  * 核心是 [check]：`check(expr, expected) -> Type`，算完写回 [ExprNode.type]。
  * 批次 A 已实现：字面量、路径、块、if / while / loop / break / continue / return；

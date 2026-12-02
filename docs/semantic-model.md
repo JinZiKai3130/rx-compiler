@@ -119,8 +119,9 @@ class FunctionInfo(
 
 class ConstantInfo(
     val symbol: ConstantSymbol,
-    val declaredType: Type,
-    val value: ConstValue,
+    val owner: StructSymbol?,          // null = 顶层常量
+    val declaredType: Type?,           // accepted program 中非 null
+    val value: ConstValue?,            // accepted program 中非 null
 )
 ```
 
@@ -145,6 +146,7 @@ class ConstantInfo(
 | `places` | `ExprNode` | `PlaceInfo` | `ExprChecker.checkPlace` |
 | `derivedMethods` | `(StructSymbol, Derive)` | `DerivedMethodInfo` | `GlobalConstraints` |
 | `constValues` | `ConstantSymbol` | `ConstValue` | `ConstEval` |
+| `structLayouts` | `StructSymbol` | `StructLayout` | `LayoutPass` |
 
 模型对外只暴露 `Map` 只读接口或查询方法；`ModelBuilder` 内部保留可变表。
 
@@ -681,12 +683,12 @@ fun analyze(crate: CrateNode): SemanticModel {
     EntryChecker.check(crate)                      // main 契约；记录 entry 节点
     ctx.constEval.evaluateAll(crate)               // 常量值 → constValues
     StructResolver(ctx).resolve(crate.items)       // 字段类型 → typeRefs
-    LayoutPass(ctx).compute(crate.items)           // StructInfo / StructLayout
     FunctionResolver(ctx).resolve(crate.items)     // 签名 + FunctionInfo
-    GlobalConstraints(ctx).check(crate.items)      // derive 能力 + DerivedMethodInfo
+    GlobalConstraints(ctx).check(crate.items)      // 递归布局有限大小 + derive 能力
+    LayoutPass(ctx).run(crate.items)               // StructInfo.layout
     BodyChecker(ctx).check(crate.items)            // 局部变量 / letBindings / stmtDiverges
-    SlotAllocator(ctx).assign()                    // LocalSymbol.slot
-    return builder.build(crate, ctx.globals)       // 只读 model
+    SlotAllocator(ctx).assign(crate.items)         // LocalSymbol.slot
+    return builder.build(crate, ctx.globals, ctx.constEval)   // 只读 model
 }
 ```
 
@@ -722,8 +724,8 @@ fun analyze(crate: CrateNode): SemanticModel {
 7. 所有 `LetNode` 有 `letBindings`，且 `LocalSymbol.slot >= 0`；
 8. 同一函数内 `LocalSymbol.id` / `slot` 唯一；
 9. 所有 `BreakExprNode` / `ContinueExprNode` 有目标 `LoopInfo`；
-10. 所有 `StructNode` 有 `StructInfo` / `StructLayout`；
-11. 所有 `ConstNode` 有 `ConstValue`；
+10. 所有 `StructNode` 有 `StructInfo` / `StructLayout`，字段顺序/下标/offset 自洽；
+11. 所有 `ConstNode` 有 `declaredType` 和 `ConstValue`，且二者类型一致；
 12. 所有可达的 `TypeRefNode` 有 `typeRefs`；
 13. `entry` 是非空、顶层、签名合法的函数；
 14. 同一个 key 被重复记录时，值必须一致（`ModelBuilder.record` 里 assert）。
@@ -888,14 +890,40 @@ self → 参数（源码顺序）→ let（声明顺序）
 
 > 说明：`slot` 只是“函数内第几个局部”，不是最终栈偏移；具体偏移由 IR 根据类型布局计算。Phase 3 也不做寄存器分配。
 
-### Phase 4：常量与布局
+### Phase 4：常量与布局（已完成，2026-12-02）
 
-- [ ] `ConstValue` 顶层化 / 公开访问。
-- [ ] `ConstEval` 写入 `constValues`。
-- [ ] `ConstantInfo`。
-- [ ] `LayoutPass`：`StructInfo.layout` / `fieldIndex`。
-- [ ] `GlobalConstraints` 复用布局 DFS 或与新 pass 协调。
-- [ ] 验收：所有 struct 有 layout；所有常量有值。
+- [x] `ConstValue` 顶层化 / 公开访问。
+- [x] `ConstEval` 写入 `constValues`。
+- [x] `ConstantInfo`（含 `declaredType`）。
+- [x] `LayoutPass`：`StructInfo.layout` / `fieldIndex`。
+- [x] `GlobalConstraints` 与新 pass 协调：先检查无限大小，再计算布局。
+- [x] 验收：所有 struct 有 layout；所有常量有值。
+
+Phase 4 实际落地内容：
+
+| 文件 | 作用 |
+|---|---|
+| `semantic/LayoutPass.kt` | 三色 DFS 计算每个 struct 的 size / align / 字段 offset，写入 `structLayouts` |
+| `semantic/ConstEval.kt` | 新增 `declaredTypeOf(symbol)` 访问器 |
+| `semantic/ModelTypes.kt` | `ConstantInfo` 增加 `declaredType`；`StructInfo.layout` 由 `LayoutPass` 填充 |
+| `semantic/SemanticModel.kt` | 新增 `structLayouts` 侧表、`recordStructLayout` / `structLayoutOf` / `layoutOf` / `constValueOrNull`；`build` 填入 layout / declaredType |
+| `semantic/SemanticAnalyzer.kt` | 第 8 步运行 `LayoutPass`（在 `GlobalConstraints` 之后） |
+| `semantic/SemanticModelVerifier.kt` | 检查 layout 完整/字段顺序/offset 单调，常量声明类型与值一致 |
+
+布局规则（与 §10.1 一致）：字段按声明顺序放置，每个字段先对齐到自己的 align；
+struct 的 align = 最大字段 align，size 向上取整到 align；空 struct 为 size 0 / align 1。
+
+验证结果（本地语料）：
+
+- `tests/official/semantic`：accept **69/69** 通过 model 验证，reject **167/167** 仍正常拒绝；
+- `tests/official/codegen`：**60/60** 通过 model 验证；
+- 手工抽查（`Empty` / `Inner { bool, [i32; 3] }` / `Outer { i32, Empty, Inner, &mut i32, Box<i32>, Vec<bool> }`）：
+  - `Inner`：bool@0、数组@4、size 16、align 4；
+  - `Outer`：offset 0/4/4/20/24/28、size 32、align 4；
+- `make compiler` 通过。
+
+> 说明：`offset` / `size` 只是 IR 生成 GEP / alloca 的输入，不改变语义检查结果；
+> `bool` 的 4 字节与 `Vec` 的 4 字节句柄是当前 IR 约定（见 §9.4/§9.5）。
 
 ### Phase 5：控制流
 

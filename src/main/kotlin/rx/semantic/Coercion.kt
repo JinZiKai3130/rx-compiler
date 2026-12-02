@@ -3,7 +3,7 @@ package rx.semantic
 import rx.ast.*
 
 /**
- * 类型可赋值性 / 公共类型（阶段 8 共用）。
+ * 类型可赋值性 / 公共类型（阶段 9 共用）。
  *
  * 这里只处理"类型 → 类型"的规则。"无后缀字面量按 expected 定型"发生在
  * [ExprChecker.check] 的 IntLitNode 分支，不在这里。

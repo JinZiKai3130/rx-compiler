@@ -22,6 +22,10 @@ import rx.ast.*
  * 10. `params` / `selfLocal` 是否都在 `locals` 里？
  * 11. 每个局部（包括路径引用到的局部）是否已经有 slot？
  *
+ * Phase 4 负责“常量与布局”：
+ * 12. 每个 struct 是否有完整 layout，字段顺序/下标/offset 是否与声明一致？
+ * 13. 每个常量是否有声明类型和求值结果，且值类型与声明类型一致？
+ *
  * 两个例外：
  * - `CallExprNode.callee` 是“被调者 Path”，不是值位置；它的语义由调用目标表达，
  *   所以不要求 `callee.type`（但 Phase 2 仍要求它有 PathBinding）；
@@ -46,6 +50,8 @@ object SemanticModelVerifier {
 
         fun checkCrate(crate: CrateNode) {
             crate.items.forEach(::checkItem)
+            checkStructInfos()
+            checkConstantInfos()
         }
 
         private fun checkItem(item: ItemNode) {
@@ -129,6 +135,128 @@ object SemanticModelVerifier {
             }
             if (info.locals.any { it.owner == null }) {
                 issue(fn.span, "function '${fn.name}' has local without owner")
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 常量与布局（Phase 4）
+        // ------------------------------------------------------------------
+
+        /** 每个 struct 都要有布局，且布局与声明顺序一致。 */
+        private fun checkStructInfos() {
+            for (info in model.structs) {
+                val span = info.symbol.node.span
+                val name = info.symbol.name
+                val layout = info.layout
+                if (layout == null) {
+                    issue(span, "struct '$name' has no layout")
+                    continue
+                }
+
+                val declared = info.symbol.node.fields
+                if (layout.fields.size != declared.size) {
+                    issue(
+                        span,
+                        "struct '$name' layout has ${layout.fields.size} fields, " +
+                            "expected ${declared.size}",
+                    )
+                }
+                if (layout.align < 1) {
+                    issue(span, "struct '$name' has invalid align ${layout.align}")
+                }
+                if (layout.size < 0) {
+                    issue(span, "struct '$name' has invalid size ${layout.size}")
+                }
+                if (layout.align > 0 && layout.size % layout.align != 0) {
+                    issue(
+                        span,
+                        "struct '$name' size ${layout.size} is not a multiple of " +
+                            "align ${layout.align}",
+                    )
+                }
+                if (info.fieldIndex.size != declared.size) {
+                    issue(
+                        span,
+                        "struct '$name' fieldIndex has ${info.fieldIndex.size} entries, " +
+                            "expected ${declared.size}",
+                    )
+                }
+                for ((fieldName, index) in info.fieldIndex) {
+                    if (declared.getOrNull(index)?.name != fieldName) {
+                        issue(span, "struct '$name' field '$fieldName' has wrong index $index")
+                    }
+                }
+
+                var previousOffset = 0
+                for ((position, field) in layout.fields.withIndex()) {
+                    if (field.index != position) {
+                        issue(
+                            span,
+                            "struct '$name' field '${field.name}' index ${field.index}, " +
+                                "expected $position",
+                        )
+                    }
+                    val declaration = declared.getOrNull(position)
+                    when {
+                        declaration == null ->
+                            issue(span, "struct '$name' layout has extra field '${field.name}'")
+                        declaration.name != field.name ->
+                            issue(
+                                span,
+                                "struct '$name' layout field $position is '${field.name}', " +
+                                    "expected '${declaration.name}'",
+                            )
+                    }
+                    if (field.type != info.symbol.fields[field.name]) {
+                        issue(
+                            span,
+                            "struct '$name' field '${field.name}' layout type ${field.type} " +
+                                "does not match the field table",
+                        )
+                    }
+                    if (field.offset < previousOffset) {
+                        issue(
+                            span,
+                            "struct '$name' field '${field.name}' offset ${field.offset} " +
+                                "overlaps the previous field",
+                        )
+                    }
+                    if (field.offset < 0 || field.offset > layout.size) {
+                        issue(
+                            span,
+                            "struct '$name' field '${field.name}' offset ${field.offset} " +
+                                "is outside the struct",
+                        )
+                    }
+                    previousOffset = field.offset
+                }
+            }
+        }
+
+        /** 每个常量都要有声明类型和求值结果，且值类型与声明类型一致。 */
+        private fun checkConstantInfos() {
+            for (info in model.constants) {
+                val span = info.symbol.node.span
+                val name = info.symbol.name
+                val declared = info.declaredType
+                val value = info.value
+
+                if (declared == null) {
+                    issue(span, "constant '$name' has no declared type")
+                }
+                if (value == null) {
+                    issue(span, "constant '$name' has no evaluated value")
+                }
+                if (declared != null && value != null && value.type != declared) {
+                    issue(
+                        span,
+                        "constant '$name' value type ${value.type} does not match " +
+                            "declared type $declared",
+                    )
+                }
+                if (model.constValueOrNull(info.symbol) == null) {
+                    issue(span, "constant '$name' is missing from constValues")
+                }
             }
         }
 

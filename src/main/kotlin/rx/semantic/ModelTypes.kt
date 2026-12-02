@@ -30,7 +30,7 @@ class FieldLayout(
  *
  * - [symbol] 是名字解析/关联项挂载的身份；
  * - [fieldIndex] 现在就能从声明顺序得到，IR 用它把字段名转成下标；
- * - [layout] 在 Phase 4 之前为 null，之后由 `LayoutPass` 填充。
+ * - [layout] 由 [LayoutPass] 在 Phase 4 填充；accepted program 中非 null。
  */
 class StructInfo(
     val symbol: StructSymbol,
@@ -63,12 +63,15 @@ class FunctionInfo(
 /**
  * 常量的语义摘要。
  *
- * [value] 来自 [ConstEval]；accepted program 中所有常量都会被强制求值，
- * 因此正常路径下非 null。保留可空是为了让“尚未求值”和“求值失败”在框架上可表达。
+ * - [declaredType] 来自源码里写的类型（经 [SemanticContext.resolveType] 解析）；
+ * - [value] 来自 [ConstEval]；accepted program 中所有常量都会被强制求值，
+ *   因此正常路径下两者都非 null。保留可空是为了让“尚未求值”和“求值失败”
+ *   在框架上可表达。
  */
 class ConstantInfo(
     val symbol: ConstantSymbol,
     val owner: StructSymbol?,
+    val declaredType: Type?,
     val value: ConstValue?,
 )
 

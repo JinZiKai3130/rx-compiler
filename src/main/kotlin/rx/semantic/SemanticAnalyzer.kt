@@ -22,16 +22,20 @@ import rx.ast.CrateNode
  * | 5 | [StructResolver]   | 结构体字段类型（`Vec<Self>` 也在这里解析）              |
  * | 6 | [FunctionResolver] | 函数/方法签名类型                                       |
  * | 7 | [GlobalConstraints]| 全局约束：递归布局有限大小、derive 能力                  |
- * | 8 | [BodyChecker]      | 函数体名字解析 + 表达式检查                             |
+ * | 8 | [LayoutPass]        | 结构体布局：字段 offset / size / align（Phase 4）      |
+ * | 9 | [BodyChecker]       | 函数体名字解析 + 表达式检查                             |
+ * | 10| [SlotAllocator]     | 局部变量 slot（self → 参数 → let）                     |
  *
- * 阶段顺序是硬约束：2 必须在 4/5/6/8 之前（关联项在那里登记），
- * 5/6 必须在 8 之前（body 检查要用字段表和签名）。
+ * 阶段顺序是硬约束：2 必须在 4/5/6/9 之前（关联项在那里登记），
+ * 5/6 必须在 9 之前（body 检查要用字段表和签名）。
+ * 7 必须在 8 之前：布局计算要求递归结构已经没有无限大小。
  *
  * Phase 0 建立了声明摘要（struct/function/constant）；
  * Phase 1 补上了类型侧表（`typeRefs`）和表达式/块的类型写回；
  * Phase 2 补上了路径/调用/方法/字段/结构体字面量的名字绑定；
- * Phase 3 补上了局部变量身份（id/owner）和函数局部表 + slot。
- * 布局、控制流、place、derive 等侧表由后续 Phase 逐步填充。
+ * Phase 3 补上了局部变量身份（id/owner）和函数局部表 + slot；
+ * Phase 4 补上了常量声明类型/值导出和结构体字节布局。
+ * 控制流、place、derive 等侧表由后续 Phase 逐步填充。
  *
  * 约定：fail-fast——第一个语义错误立即抛 [SemanticError]，CLI 捕获后 exit 1；
  * 因此只有 accepted program 才需要（也才会）返回完整的 model。
@@ -52,8 +56,9 @@ class SemanticAnalyzer {
         StructResolver(ctx).resolve(crate.items)       // 5 结构体字段
         FunctionResolver(ctx).resolve(crate.items)     // 6 函数签名
         GlobalConstraints(ctx).check(crate.items)      // 7 全局约束（递归布局 / derive 能力）
-        BodyChecker(ctx).check(crate.items)            // 8 函数体 + 局部变量登记
-        SlotAllocator(ctx).assign(crate.items)         // 9 局部变量 slot 编号
+        LayoutPass(ctx).run(crate.items)               // 8 结构体布局
+        BodyChecker(ctx).check(crate.items)            // 9 函数体 + 局部变量登记
+        SlotAllocator(ctx).assign(crate.items)         // 10 局部变量 slot 编号
 
         // 所有检查通过后，把语义产物整理成只读 model；IR 从这里开始接手。
         return builder.build(crate, ctx.globals, ctx.constEval)

@@ -10,7 +10,7 @@ import rx.ast.*
  * 2. 为每个关联项建立符号（方法/关联函数、关联常量）；
  * 3. 挂到 [StructSymbol.associatedValues]，跨 impl 块共享并查重。
  *
- * 不解析签名（阶段 6）、不求值常量（阶段 4）、不检查函数体（阶段 8）。
+ * 不解析签名（阶段 6）、不求值常量（阶段 4）、不检查函数体（阶段 9）。
  */
 class ImplRegistry(private val ctx: SemanticContext) {
 

@@ -66,6 +66,9 @@ class ConstEval(
      */
     fun evaluatedValue(symbol: ConstantSymbol): ConstValue? = values[symbol]
 
+    /** 常量的声明类型；尚未求值时返回 null。 */
+    fun declaredTypeOf(symbol: ConstantSymbol): Type? = declaredTypes[symbol]
+
     // ------------------------------------------------------------------
     // 核心
     // ------------------------------------------------------------------
