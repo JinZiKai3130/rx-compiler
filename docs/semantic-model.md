@@ -221,6 +221,14 @@ enum class AdjustmentStep {
 - 当前 `Coercion.assignable` / `join` 只判断“能不能”，不产出调整步骤；实现时增加 `planAdjustment(from, to): List<AdjustmentStep>?`，复用同样的规则。
 - 实现顺序建议：先只记录 `&mut T → &T`、`&Box<T> → &T` 这类会影响 IR 生成（需要解引用/取地址）的调整；identity 可以省略。
 
+Phase 6 实现备注：
+
+- identity（`from == to`）不写侧表；`ModelBuilder.recordAdjustment` 只接收非 identity 的记录。
+- `planAdjustment` 除了 `assignable` 的引用弱化 / Box 收敛，还覆盖运算符站点上的 `&T → T`（`[DEREF_REF]`，例如 `x += &y`）。
+- `REBORROW_MUT` 需要 place/权限上下文，只出现在 `ReceiverAdjustment.steps`，不由 `planAdjustment` 猜测。
+- `if` 分支、`loop` 的 break 载荷、数组元素等 LUB 调整记录在**分支/载荷/元素表达式**上，不记录在 `if` / `loop` / 数组节点上；整个表达式再被外层使用时，外层站点会单独记录。
+- 函数体的块结果也会向返回类型记录一次 adjustment。
+
 #### 3.1.4 与 Rust 类型检查的对应
 
 这一阶段处理的是 Rust 编译器里的**类型解析 + 类型检查结果保存**，不是借用检查，也不是布局/单态化：
@@ -610,10 +618,13 @@ sealed interface Projection {
 ```
 
 - `ExprChecker.checkPlace(expr)` 成功时写入 `places[expr] = placeInfo`；
-- 非 place 表达式没有条目；
+- 非 place 表达式没有条目；但**需要地址的值表达式**（`&mut 3` 的操作数、
+  `Vec::new().push(..)` 的 receiver）会以 `Temporary` root 额外登记；
 - `mutable` / `underShared` 保留现有 `Place` 的语义；
 - `Temporary` 表示需要 materialize 的值表达式（`&mut 3`、`make_array()[0]`、`Vec::new().push(5)`）。
 - `PlaceInfo.type` 应等于 `expr.type`，`ModelVerifier` 校验。
+- Phase 6 实现后，字段 / 下标 / 解引用表达式统一走 `checkPlace`，
+  因此即使它们作为值使用，也会留下完整的 root + projection 信息。
 
 #### 3.7.2 求值顺序（IR 必须遵守）
 
@@ -837,7 +848,7 @@ Phase 1 实际落地内容：
 
 - [x] `PathExprNode → PathBinding`（值位置、调用被调者、常量路径都覆盖）。
 - [x] `CallExprNode → CallTarget`。
-- [x] `MethodCallExprNode → MethodTarget`（目标已记录；receiver 调整链的 steps 留到 Phase 6）。
+- [x] `MethodCallExprNode → MethodTarget`（目标已记录；receiver 调整链已在 Phase 6 补全）。
 - [x] `FieldExprNode → FieldAccess`（字段声明顺序下标）。
 - [x] `StructLitNode → StructSymbol`（包括 `Self { ... }`）。
 - [x] `LetNode → LocalSymbol`。
@@ -861,7 +872,7 @@ Phase 2 实际落地内容：
 - `tests/official/codegen`：**60/60** 通过 model 验证；
 - `make compiler` 通过。
 
-> 说明：`MethodTarget.adjustment.steps` 在 Phase 2 先留空；目标种类（inherent / derived / builtin / array len / clone fallback）已经正确，Phase 6 再补精确的 deref/autoref 链。`PathBinding` 对常量路径也适用，因为 `ConstEval` 同样是一个名字解析点。
+> 说明：`MethodTarget.adjustment.steps` 在 Phase 2 先留空；目标种类（inherent / derived / builtin / array len / clone fallback）已经正确，Phase 6 已补上精确的 deref/autoref 链。`PathBinding` 对常量路径也适用，因为 `ConstEval` 同样是一个名字解析点。
 
 ### Phase 3：局部变量与槽位（已完成，2026-12-01）
 
@@ -964,13 +975,51 @@ Phase 5 实际落地内容：
 > 说明：`stmtDiverges` 与 `ExprNode.diverges` 是两层信息：前者是“语句层是否可达”的持久记录，
 > 后者是“表达式是否发散”的类型检查副产物；IR 两者都会用到。
 
-### Phase 6：coercion 与 place
+### Phase 6：coercion 与 place（已完成，2026-12-02）
 
-- [ ] `TypeAdjustment` / `AdjustmentStep` / `planAdjustment`。
-- [ ] coercion 站点记录。
-- [ ] `PlaceInfo` / `PlaceRoot` / `Projection`。
-- [ ] `checkPlace` 成功时写入 `places`。
-- [ ] 验收：引用/可变性相关语料仍通过；model 中 place 信息完整。
+- [x] `TypeAdjustment` / `AdjustmentStep` / `planAdjustment`。
+- [x] coercion 站点记录。
+- [x] `PlaceInfo` / `PlaceRoot` / `Projection`。
+- [x] `checkPlace` 成功时写入 `places`。
+- [x] 验收：引用/可变性相关语料仍通过；model 中 place 信息完整。
+
+Phase 6 实际落地内容：
+
+| 文件 | 作用 |
+|---|---|
+| `semantic/Coercion.kt` | `planAdjustment(from, to)`：identity → 空；`&mut T → &T` → `MUT_REF_TO_SHARED`；Box 链 → `DEREF_BOX`；`&T → T` → `DEREF_REF`（运算符站点） |
+| `semantic/Place.kt` | 检查期 `Place` 增加 `root` / `projections`，并提供 `toPlaceInfo()` |
+| `semantic/FlowTypes.kt` | `PlaceInfo` 改为 data class，便于同一节点重复 check 时幂等登记 |
+| `semantic/ExprChecker.kt` | coercion 站点记录；字段/下标/解引用统一走 `checkPlace`；非 place 但需地址的值物化为 `Temporary` place；方法 receiver 调整链填入 `ReceiverAdjustment.steps` |
+| `semantic/BodyChecker.kt` | `let` 初始化器、函数体块、无分号表达式语句的 adjustment 记录 |
+| `semantic/SemanticModelVerifier.kt` | 校验 adjustment 的 from/steps、place 的 root/projection 类型链、方法 receiver 调整 |
+
+覆盖的 coercion 站点：
+
+- `let x: T = e` 的 `e`；
+- 普通赋值 RHS、复合赋值的算术/位运算 RHS；
+- 函数/方法/构造器实参；
+- 结构体字段值、数组元素；
+- `return` 值、`break` 载荷；
+- `if` 分支结果、`loop` 的多个 break 的 LUB；
+- 函数体块结果。
+
+其中 `if` / `loop` / 数组的调整记录在分支块 / break 载荷 / 元素表达式上；
+identity 不写表。`REBORROW_MUT` 只由方法 receiver 解析产生。
+
+验证结果（本地语料）：
+
+- `tests/official/semantic`：accept **69/69** 通过 model 验证，reject **167/167** 仍正常拒绝；
+- `tests/official/codegen`：**60/60** 通过 model 验证；
+- 手工抽查：
+  - `read(&b)`，`b: Box<Box<i32>>` → `&Box<Box<i32>> → &i32`，steps `[DEREF_BOX, DEREF_BOX]`；
+  - `[&mut a, &b]` → 第一个元素记录 `&mut i32 → &i32` / `[MUT_REF_TO_SHARED]`；
+  - `x += &2` → `&i32 → i32` / `[DEREF_REF]`；
+  - `r.add(2)`，`r: &mut Box<Counter>`，`add(&mut self)` → `[DEREF_REF, DEREF_BOX, BORROW_MUT]`；
+  - `&mut 20` 的字面量操作数登记为 `Temporary` place；
+  - `self.field` → root `Local(self)` + `[DerefRef, Field(...)]`；
+  - `make().field` → root `Temporary(make())` + `[Field(...)]`；
+- `make compiler` 通过。
 
 ### Phase 7：derive 与运行时映射
 

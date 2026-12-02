@@ -6,9 +6,12 @@ import rx.ast.*
  * 阶段 9（二）：表达式检查。
  *
  * 核心是 [check]：`check(expr, expected) -> Type`，算完写回 [ExprNode.type]。
- * 批次 A 已实现：字面量、路径、块、if / while / loop / break / continue / return；
- * 其余节点（运算符、调用、字段、下标、强转、数组、结构体字面量）暂时返回
- * [UnknownType]，由批次 B–F 逐个替换。
+ *
+ * 已实现：字面量、路径、块、控制流、运算符、调用/方法、字段/下标/解引用、
+ * 强转、数组与结构体字面量。Phase 6 起还负责：
+ * - 在 coercion 站点写 `adjustments`（[TypeAdjustment]）；
+ * - 成功解析 place 时写 `places`（[PlaceInfo] / root + projection）；
+ * - 填满方法调用 receiver 的 deref/autoref 调整链。
  *
  * 块也是表达式（[BlockExprNode]），但块的作用域与语句归 [BodyChecker] 管，
  * 这里只回调 `body.checkBlock`，两边互相调用所以持有它的引用。
@@ -46,8 +49,9 @@ class ExprChecker(
             is UnaryExprNode -> checkUnary(expr)
             is ReferenceExprNode -> checkReference(expr)
             is BinaryExprNode -> checkBinary(expr, expected)
-            is FieldExprNode -> placeOfField(expr).type
-            is IndexExprNode -> placeOfIndex(expr).type
+            // 字段/下标作为值时也要留下 place 信息：IR 可能直接按地址读取。
+            is FieldExprNode -> checkPlace(expr)!!.type
+            is IndexExprNode -> checkPlace(expr)!!.type
             is MethodCallExprNode -> checkMethodCall(expr)
             is CastExprNode -> checkCast(expr)
             is ArrayLitNode -> checkArrayLit(expr, expected)
@@ -79,6 +83,41 @@ class ExprChecker(
         return type
     }
 
+    /**
+     * 记录一个 coercion 站点：表达式的自身类型 → 使用点目标类型。
+     *
+     * identity（`from == to`）不写侧表；IR 读不到 adjustment 就按原值使用。
+     * `?` 尚未定型的脚手架路径也跳过；accepted program 不会留下这种记录。
+     */
+    internal fun recordAdjustment(expr: ExprNode, target: Type) {
+        val from = expr.type ?: return
+        if (from == target) return
+        val steps = planAdjustment(from, target) ?: return
+        ctx.model.recordAdjustment(expr, TypeAdjustment(from, target, steps))
+    }
+
+    /**
+     * 需要地址、但语法上不是 place 的值表达式（`&mut 3` 的操作数、
+     * `Vec::new().push(..)` 的 receiver）物化为 `Temporary` place。
+     *
+     * 这只在借用/方法接收者这类**确实需要地址**的位置调用；
+     * 普通值读取不记录，避免 places 表膨胀。
+     */
+    private fun recordTemporaryPlace(expr: ExprNode) {
+        val type = expr.type ?: return
+        if (type == UnknownType) return
+        ctx.model.recordPlace(
+            expr,
+            PlaceInfo(
+                root = PlaceRoot.Temporary(expr),
+                projections = emptyList(),
+                type = type,
+                mutable = true,
+                underShared = false,
+            ),
+        )
+    }
+
     private fun intLiteralType(node: IntLitNode, expected: Type?): Type = when (node.suffix) {
         "i32" -> I32Type
         "u32" -> U32Type
@@ -91,11 +130,13 @@ class ExprChecker(
     private fun checkIf(node: IfExprNode, expected: Type?): Type {
         val condType = check(node.condition, BoolType)
         requireAssignable(condType, BoolType, node.condition.span, "if condition")
+        recordAdjustment(node.condition, BoolType)
 
         val thenType = body.checkBlock(node.thenblock, expected)
         val elseBranch = node.elseBranch
         if (elseBranch == null) { // 没有else分支，直接走
             requireAssignable(thenType, UnitType, node.thenblock.span, "if without else")
+            recordAdjustment(node.thenblock, UnitType)
             // 没有 else 时 false 路径会继续执行，只有条件发散才让 if 发散。
             node.diverges = node.condition.diverges
             return UnitType
@@ -104,7 +145,20 @@ class ExprChecker(
         val elseType = check(elseBranch, expected)
         node.diverges = node.condition.diverges ||
             (node.thenblock.diverges && elseBranch.diverges)
-        return join(thenType, elseType, node.span, "if branches")
+
+        // 有外层期望时，两个分支都向它靠拢；否则用 LUB。
+        // 记录在**分支结果**上，而不是 if 节点上：IR 在每个分支末尾调整。
+        val result = if (expected != null &&
+            assignable(thenType, expected) &&
+            assignable(elseType, expected)
+        ) {
+            expected
+        } else {
+            join(thenType, elseType, node.span, "if branches")
+        }
+        recordAdjustment(node.thenblock, result)
+        recordAdjustment(elseBranch, result)
+        return result
     }
 
     private fun checkWhile(node: WhileExprNode, expected: Type?): Type {
@@ -157,11 +211,25 @@ class ExprChecker(
             ctx.loopStack.removeLast()
         }
 
-        var result: Type = NeverType
-        for (breakInfo in info.breaks) {
-            result = join(result, breakInfo.valueType, node.span, "break values")
+        // 有外层期望时，所有 break 载荷都向它调整；否则取载荷的 LUB。
+        // 没有任何 break 的 loop 仍然是 `!`（外层 expected 不影响发散性）。
+        val result = if (expected != null &&
+            info.breaks.isNotEmpty() &&
+            info.breaks.all { assignable(it.valueType, expected) }
+        ) {
+            expected
+        } else {
+            var joined: Type = NeverType
+            for (breakInfo in info.breaks) {
+                joined = join(joined, breakInfo.valueType, node.span, "break values")
+            }
+            joined
         }
         info.resultType = result
+        // break 的载荷也要向 loop 的最终结果类型调整（例如 &mut T → &T）。
+        for (breakInfo in info.breaks) {
+            breakInfo.node.value?.let { recordAdjustment(it, result) }
+        }
         // 没有 break ⇒ 永不结束；有 break 时，只有所有 break 载荷都发散才发散。
         node.diverges = info.breaks.isEmpty() || info.breaks.all { it.diverges }
         return result
@@ -199,12 +267,18 @@ class ExprChecker(
     private fun checkReturn(node: ReturnExprNode): Type {
         val valueType = node.value?.let { check(it, ctx.currentReturnType) } ?: UnitType
         requireAssignable(valueType, ctx.currentReturnType, node.span, "return value")
+        node.value?.let { recordAdjustment(it, ctx.currentReturnType) }
         return NeverType
     }
     
-    /** `&expr` / `&mut expr`：先只给出类型；place 与可变性检查在批次 C。 */
+    /**
+     * `&expr` / `&mut expr`：先通过 checkPlace 记录 place（如果是 place），
+     * 再检查 `&mut` 的写权限；非 place 操作数物化成 Temporary place。
+     */
     private fun checkReference(node: ReferenceExprNode): Type {
         val place = checkPlace(node.operand)          // 永远先检查/定型（共用 & 和 &mut）
+        // `&mut 3` / `&make()`：操作数不是 place，但需要物化成临时存储。
+        if (place == null) recordTemporaryPlace(node.operand)
         val inner = node.operand.type!!
 
         // 仅仅是&
@@ -255,7 +329,8 @@ class ExprChecker(
             operand
         }
 
-        UnOp.DEREF -> placeOfDeref(node).type
+        // `*p` 是 place：走 checkPlace 才能把 root/projection 记进 model。
+        UnOp.DEREF -> checkPlace(node)!!.type
     }
 
     private fun checkBinary(node: BinaryExprNode, expected: Type?): Type = when (node.op) {
@@ -405,6 +480,7 @@ class ExprChecker(
         if (node.op == AssignOp.ASSIGN) {
             val valueType = check(node.value, place.type)        // 让无后缀字面量按目标定型
             requireAssignable(valueType, place.type, node.value.span, "assignment")
+            recordAdjustment(node.value, place.type)
             return UnitType
         }
         // 复合赋值 ↓
@@ -434,6 +510,7 @@ class ExprChecker(
                     )
                 }
                 requireSameOperandType(rhs, targetType, node)
+                recordAdjustment(node.value, targetType)
 
             }
 
@@ -445,6 +522,7 @@ class ExprChecker(
                     )
                 }
                 requireSameOperandType(rhs, targetType, node)
+                recordAdjustment(node.value, targetType)
             }
 
             AssignOp.SHL_ASSIGN, AssignOp.SHR_ASSIGN -> { // 左移 右移
@@ -477,29 +555,43 @@ class ExprChecker(
         }
     }
 
-    private fun checkPlace(expr: ExprNode): Place? = when (expr) {
-        is PathExprNode   -> placeOfPath(expr)
-        is UnaryExprNode  -> if (expr.op == UnOp.DEREF) placeOfDeref(expr)
-                            else { check(expr); null }
-        is FieldExprNode  -> placeOfField(expr)
-        is IndexExprNode  -> placeOfIndex(expr)
-        else              -> { check(expr); null }   // 字面量 / 二元 / 调用 / 块 / 强转…
+    private fun checkPlace(expr: ExprNode): Place? {
+        val place = when (expr) {
+            is PathExprNode   -> placeOfPath(expr)
+            is UnaryExprNode  -> if (expr.op == UnOp.DEREF) placeOfDeref(expr)
+                                else { check(expr); null }
+            is FieldExprNode  -> placeOfField(expr)
+            is IndexExprNode  -> placeOfIndex(expr)
+            else              -> { check(expr); null }   // 字面量 / 二元 / 调用 / 块 / 强转…
+        }
+        // 每个成功的 place 都写入侧表；重复 check 同一节点时，
+        // PlaceInfo 是 data class，相同内容不会触发 ModelBuilder 的冲突检查。
+        if (place != null) ctx.model.recordPlace(expr, place.toPlaceInfo())
+        return place
     }
 
     private fun placeOfPath(node: PathExprNode): Place? {
         val type = check(node)
         val segment = node.segments.singleOrNull() ?: return null
         val symbol = ctx.currentScope.lookupValue(segment.name) as? LocalSymbol ?: return null
-        return Place(type, symbol.mutable, underShared = false)
+        return Place(
+            type = type,
+            mutable = symbol.mutable,
+            underShared = false,
+            root = PlaceRoot.Local(symbol),
+            projections = emptyList(),
+        )
     }
 
     private fun placeOfDeref(node: UnaryExprNode): Place {
         val base = checkPlace(node.operand)          // 保证 operand.type 已写回
         val operandType = node.operand.type!!        // 契约：checkPlace 后非 null
+        val root = base?.root ?: PlaceRoot.Temporary(node.operand)
+        val projections = base?.projections ?: emptyList()
 
         if (operandType == UnknownType) {            // 脚手架通配，见下
             node.type = UnknownType                  // 契约：checkPlace 返回后 type 必须非 null
-            return Place(UnknownType, mutable = true, underShared = false)
+            return Place(UnknownType, mutable = true, underShared = false, root, projections)
         }
 
         val place = when (operandType) {
@@ -509,6 +601,8 @@ class ExprChecker(
                     type = operandType.inner,
                     mutable = operandType.mutable && !inherited,
                     underShared = inherited || !operandType.mutable,
+                    root = root,
+                    projections = projections + Projection.DerefRef,
                 )
             }
             // Box<T> 的解引用是"投影"：可写性跟盒子本身走；
@@ -517,16 +611,14 @@ class ExprChecker(
                 type = operandType.element,
                 mutable = base?.mutable ?: true,
                 underShared = base?.underShared ?: false,
+                root = root,
+                projections = projections + Projection.DerefBox,
             )
             else -> throw SemanticError(node.span, "cannot dereference a value of type $operandType")
         }
         node.type = place.type        // ← 契约：checkPlace 返回后 type 一定非 null
         return place
     }
-
-    /** 脚手架：接收者类型未知时，整条投影链保持"未知但可写"，避免误报。 */
-    private fun unknownPlace(): Place =
-        Place(UnknownType, mutable = true, underShared = false)
 
     /**
      * 投影的共同第一步：剥掉接收者类型外层的引用，得到"容器本身"与
@@ -535,19 +627,32 @@ class ExprChecker(
      *   `&T`     → 只读，并且毒化后续（里面的 `&mut` 是假的）
      *   `&mut T` → 可写（绑定是不是 `mut` 无关：`let r: &mut T` 也能写）
      *
-     * 返回 (容器类型, 容器位置的 Place)；容器类型是 `?` 时第二个元素无意义。
+     * 每剥一层都追加一个投影。receiver 不是 place（`make().field`）时，
+     * 以 [baseExpr] 为 `Temporary` root：IR 先求值一次再投影。
      */
-    private fun containerPlace(base: Place?, baseType: Type): Pair<Type, Place?> {
+    private fun containerPlace(
+        base: Place?,
+        baseType: Type,
+        baseExpr: ExprNode,
+    ): Pair<Type, Place> {
         var type = baseType
-        var place = base
+        var place = base ?: Place(
+            type = baseType,
+            mutable = true,
+            underShared = false,
+            root = PlaceRoot.Temporary(baseExpr),
+            projections = emptyList(),
+        )
         while (true) {
             when (type) {
                 is RefType -> {
-                    val inherited = place?.underShared ?: false
+                    val inherited = place.underShared
                     place = Place(
                         type = type.inner,
                         mutable = type.mutable && !inherited,
                         underShared = inherited || !type.mutable,
+                        root = place.root,
+                        projections = place.projections + Projection.DerefRef,
                     )
                     type = type.inner
                 }
@@ -557,8 +662,10 @@ class ExprChecker(
                     // 等价于对盒子内容取下标，权限照抄盒子本身，不毒化。
                     place = Place(
                         type = type.element,
-                        mutable = place?.mutable ?: true,
-                        underShared = place?.underShared ?: false,
+                        mutable = place.mutable,
+                        underShared = place.underShared,
+                        root = place.root,
+                        projections = place.projections + Projection.DerefBox,
                     )
                     type = type.element
                 }
@@ -575,29 +682,46 @@ class ExprChecker(
      * 这就是 `fn f(values: [&mut i32; 1]) { *values[0] = 2; }` 合法、
      * 而 `fn f(values: Vec<&mut i32>) { *values[0] = 2; }` 非法的差别来源。
      */
-    private fun ownedProjection(type: Type, container: Place?): Place = Place(
+    private fun ownedProjection(
+        type: Type,
+        container: Place,
+        projection: Projection,
+    ): Place = Place(
         type = type,
-        // base == null：接收者是临时值（`make().field`），归我们所有 → 可写
-        mutable = container?.mutable ?: true,
-        underShared = container?.underShared ?: false,
+        // 接收者是临时值（`make().field`）时 container.mutable 已在
+        // containerPlace 里设为 true，归我们所有 → 可写。
+        mutable = container.mutable,
+        underShared = container.underShared,
+        root = container.root,
+        projections = container.projections + projection,
     )
 
     /**
      * 借用型投影（Vec 元素）：元素是"借"出来的，要碰它就得先能可变地借到
      * 容器本身。容器只读时，元素位置只读，且其中的 `&mut` 一并失效。
      */
-    private fun borrowingProjection(type: Type, container: Place?): Place {
-        val writable = container?.mutable ?: true
+    private fun borrowingProjection(
+        type: Type,
+        container: Place,
+        projection: Projection,
+    ): Place {
+        val writable = container.mutable
         return Place(
             type = type,
             mutable = writable,
-            underShared = (container?.underShared ?: false) || !writable,
+            underShared = container.underShared || !writable,
+            root = container.root,
+            projections = container.projections + projection,
         )
     }
 
     private fun placeOfField(node: FieldExprNode): Place {
         val base = checkPlace(node.receiver)          // ← 权限在这一行接到链上
-        val (containerType, container) = containerPlace(base, node.receiver.type!!)
+        val (containerType, container) = containerPlace(
+            base,
+            node.receiver.type!!,
+            node.receiver,
+        )
 
         // 解析字段归属与类型；owner 保留下来写 FieldAccess。
         var fieldOwner: StructSymbol? = null
@@ -622,21 +746,37 @@ class ExprChecker(
 
         node.type = fieldType
 
-        // 字段名 → 声明顺序下标，IR 不再按名字查字段。
-        fieldOwner?.let { owner ->
-            val index = owner.fields.keys.indexOf(node.name)
-            ctx.model.recordFieldAccess(node, FieldAccess(owner, index, fieldType))
+        if (containerType == UnknownType) {
+            return Place(
+                type = UnknownType,
+                mutable = container.mutable,
+                underShared = container.underShared,
+                root = container.root,
+                projections = container.projections,
+            )
         }
 
-        if (containerType == UnknownType) return unknownPlace()
+        val owner = fieldOwner
+            ?: error("internal: resolved field without owner")
+        // 字段名 → 声明顺序下标，IR 不再按名字查字段。
+        val index = owner.fields.keys.indexOf(node.name)
+        ctx.model.recordFieldAccess(node, FieldAccess(owner, index, fieldType))
 
         // 字段是拥有权下移的投影：可写性照抄容器，毒化状态也不变
-        return ownedProjection(fieldType, container)
+        return ownedProjection(
+            fieldType,
+            container,
+            Projection.Field(owner, index),
+        )
     }
 
     private fun placeOfIndex(node: IndexExprNode): Place {
         val base = checkPlace(node.receiver)
-        val (containerType, container) = containerPlace(base, node.receiver.type!!)
+        val (containerType, container) = containerPlace(
+            base,
+            node.receiver.type!!,
+            node.receiver,
+        )
 
         // 下标恒为 usize；传 expected，让无后缀字面量（a[0]）直接定成 usize
         // 下标类型检查
@@ -656,9 +796,23 @@ class ExprChecker(
 
         // 返回container的类型，vec和[]不同
         return when (containerType) {
-            UnknownType -> unknownPlace()
-            is ArrayType -> ownedProjection(elementType, container)     // 数组：直接投影
-            else -> borrowingProjection(elementType, container)         // Vec：借用投影
+            UnknownType -> Place(
+                type = UnknownType,
+                mutable = container.mutable,
+                underShared = container.underShared,
+                root = container.root,
+                projections = container.projections,
+            )
+            is ArrayType -> ownedProjection(     // 数组：直接投影
+                elementType,
+                container,
+                Projection.ArrayIndex,
+            )
+            else -> borrowingProjection(         // Vec：借用投影
+                elementType,
+                container,
+                Projection.VecIndex,
+            )
         }
     }
 
@@ -1051,6 +1205,7 @@ class ExprChecker(
             val actual = check(arg, expected)
             requireAssignable(actual, expected, arg.span, "argument ${index + 1} of $what")
             requireMovable(arg, expected, actual, "argument ${index + 1} of $what")
+            recordAdjustment(arg, expected)
         }
     }
 
@@ -1104,6 +1259,9 @@ class ExprChecker(
 
         // 一次遍历：类型 + place（&mut self 判定要用）
         val place = checkPlace(node.receiver)
+        // `Vec::new().push(..)` / `make().add(..)`：receiver 是值表达式，
+        // 物化成临时 place，IR 才能对它取地址/借用。
+        if (place == null) recordTemporaryPlace(node.receiver)
         val receiverType = node.receiver.type!!
 
         val resolution = resolveMethod(receiverType, node.name.name, node.span)
@@ -1125,11 +1283,10 @@ class ExprChecker(
             )
         }
 
-        // Phase 2 先记录“目标是谁”；精确的 deref/autoref 链由 Phase 6 补。
         val adjustment = ReceiverAdjustment(
             sourceType = receiverType,
             targetSelfType = resolution.selfType,
-            steps = emptyList(),
+            steps = receiverSteps(receiverType, resolution),
         )
         ctx.model.recordMethodTarget(node, resolution.toTarget(adjustment))
 
@@ -1201,6 +1358,93 @@ class ExprChecker(
             is MethodResolution.CloneFallback ->
                 MethodTarget.CloneFallback(receiverType, signature, adjustment)
         }
+
+    /**
+     * 从 receiver 表达式类型走到 self 形参的调整链。
+     *
+     * - `&mut T` 已经就是 `&mut self` 需要的参数时，用 [ReceiverStep.REBORROW_MUT]
+     *   表示重新借一次，而不是把引用整体搬走；
+     * - 其它情况先沿 `Ref` / `Box` 解引用到 self 的底层类型，再按
+     *   `&self` / `&mut self` 追加 `BORROW_SHARED` / `BORROW_MUT`；
+     * - clone 兜底没有真实的 self 实参，只保留到达“被克隆值”的解引用链。
+     */
+    private fun receiverSteps(
+        sourceType: Type,
+        resolution: MethodResolution,
+    ): List<ReceiverStep> {
+        val target = resolution.selfType
+
+        if (resolution is MethodResolution.CloneFallback) {
+            return derefSteps(sourceType, target)
+        }
+
+        val selfParam = resolution.signature.selfParam
+        val byReference = selfParam?.byReference == true
+        val actualSelf = if (byReference) {
+            RefType(selfParam.mutable, target)
+        } else {
+            target
+        }
+
+        // 已经是最终形态：共享引用直接使用；可变引用需要重借用。
+        if (sourceType == actualSelf) {
+            return if (byReference && selfParam.mutable) {
+                listOf(ReceiverStep.REBORROW_MUT)
+            } else {
+                emptyList()
+            }
+        }
+
+        val steps = mutableListOf<ReceiverStep>()
+        var current = sourceType
+        while (current != actualSelf && current != target) {
+            when (current) {
+                is RefType -> {
+                    steps += ReceiverStep.DEREF_REF
+                    current = current.inner
+                }
+
+                is BoxType -> {
+                    steps += ReceiverStep.DEREF_BOX
+                    current = current.element
+                }
+
+                else -> break
+            }
+        }
+
+        if (current == actualSelf) return steps
+        if (current == target && byReference) {
+            steps += if (selfParam.mutable) {
+                ReceiverStep.BORROW_MUT
+            } else {
+                ReceiverStep.BORROW_SHARED
+            }
+        }
+        return steps
+    }
+
+    /** 只沿 Ref/Box 解引用，直到到达 [target]；找不到时返回已走过的部分。 */
+    private fun derefSteps(sourceType: Type, target: Type): List<ReceiverStep> {
+        val steps = mutableListOf<ReceiverStep>()
+        var current = sourceType
+        while (current != target) {
+            when (current) {
+                is RefType -> {
+                    steps += ReceiverStep.DEREF_REF
+                    current = current.inner
+                }
+
+                is BoxType -> {
+                    steps += ReceiverStep.DEREF_BOX
+                    current = current.element
+                }
+
+                else -> break
+            }
+        }
+        return steps
+    }
 
     private fun resolveMethod(
         receiverType: Type,
@@ -1364,6 +1608,7 @@ class ExprChecker(
             // ③ 字段类型必须匹配（declared 当 expected，正好给字面量定型）
             val actual = check(field.value, declared)     // declared 当 expected，字面量才好定型
             requireAssignable(actual, declared, field.value.span, "field '${field.name}'")
+            recordAdjustment(field.value, declared)
         }
 
         // 少了字段就是非法初始化（本语言没有 ..Default 之类的语法）
@@ -1425,6 +1670,12 @@ class ExprChecker(
                 "array literal has $length element(s), expected ${expectedArray.length}",
             )
         }
-        return ArrayType(elementType ?: UnknownType, length)
+
+        val resultElement = elementType ?: UnknownType
+        // `[&mut a, &b]`：每个元素都向数组的公共元素类型调整。
+        for (element in node.elements) {
+            recordAdjustment(element, resultElement)
+        }
+        return ArrayType(resultElement, length)
     }
 }

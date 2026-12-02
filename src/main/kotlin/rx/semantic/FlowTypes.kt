@@ -73,8 +73,12 @@ class BreakInfo(
  *
  * [root] 是存储的起点（局部变量或临时值），[projections] 是从起点到目标值的路径。
  * IR 可以按 root 取基地址，再逐层套 projection；不需要再解析字段名。
+ *
+ * 由 [ExprChecker.checkPlace] 成功时写入侧表 `places`。需要地址的值表达式
+ * （`&mut 3` 的操作数、`Vec::new().push(..)` 的 receiver）也会以
+ * [PlaceRoot.Temporary] 的形式登记。
  */
-class PlaceInfo(
+data class PlaceInfo(
     val root: PlaceRoot,
     val projections: List<Projection>,
     val type: Type,

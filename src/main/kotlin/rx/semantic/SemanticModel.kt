@@ -17,13 +17,14 @@ import java.util.LinkedHashMap
  * - 查询方法在表项缺失时直接抛错：accepted program 的 model 必须是完整的，
  *   缺失说明语义阶段漏填，而不是 IR 该猜的东西。
  *
- * Phase 0–5 已建立：
+ * Phase 0–6 已建立：
  * - [structs] / [functions] / [constants] 按声明顺序的摘要；
  * - 类型侧表（`typeRefs`）、名字绑定侧表、局部变量表（id/owner/slot）；
  * - 常量值侧表（`constValues`）与结构体字节布局（`StructInfo.layout`）；
- * - 控制流侧表（`loopInfos` / `breakTargets` / `continueTargets` / `stmtDiverges`）。
- * place、derive 等侧表会在后续 Phase 填充；
- * 在此之前，IR 还不应该消费完整 model 的对应部分。
+ * - 控制流侧表（`loopInfos` / `breakTargets` / `continueTargets` / `stmtDiverges`）；
+ * - place 侧表（root + projection 链）与 use-site 类型调整（coercion /
+ *   receiver adjustment）。
+ * derive 等侧表会在后续 Phase 填充；在此之前，IR 还不应该消费完整 model 的对应部分。
  */
 class SemanticModel internal constructor(
     val globals: Scope,

@@ -127,6 +127,7 @@ class BodyChecker(private val ctx: SemanticContext) {
                 node.body.span,
                 "function body",
             )
+            exprs.recordAdjustment(node.body, ctx.currentReturnType)
         } finally {
             ctx.currentScope = savedScope
             ctx.currentHasSelfParam = savedHasSelf
@@ -186,6 +187,7 @@ class BodyChecker(private val ctx: SemanticContext) {
                         stmt.initializer.span,
                         "let initializer",
                     )
+                    exprs.recordAdjustment(stmt.initializer, declared)
                 }
                 // 只读位置上的 `&mut` 不能被搬进新变量（只能重借用成 `&T`）
                 exprs.requireMovable(stmt.initializer, declared, initType, "let initializer")
@@ -220,6 +222,7 @@ class BodyChecker(private val ctx: SemanticContext) {
                 val type = exprs.check(stmt.expr, expected)
                 if (!stmt.hasSemicolon) {
                     requireAssignable(type, UnitType, stmt.span, "block statement")
+                    exprs.recordAdjustment(stmt.expr, UnitType)
                 }
                 // 发散不等于类型为 !：`{ loop {}; 42 };` 的类型是 i32，
                 // 但它发散，所以外层块的后续代码同样不可达。

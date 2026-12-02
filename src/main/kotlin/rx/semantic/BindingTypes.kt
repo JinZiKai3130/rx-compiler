@@ -83,8 +83,8 @@ sealed interface CallTarget {
  * [adjustment] 记录“从 receiver 表达式到 self 形参”的过程：
  * 解引用几层、是否需要 autoref。IR 直接按 steps 生成取地址/加载指令。
  *
- * Phase 2 只保证“目标是谁”正确；`adjustment.steps` 先在 Phase 2 留空，
- * 精确的 deref/autoref 链由 Phase 6（place/coercion）补全。
+ * Phase 6 起 steps 已由 [ExprChecker] 的 receiver 解析链填满；
+ * 普通 use-site 的类型调整在 `TypeAdjustment` 侧表里，二者不要混用。
  */
 sealed interface MethodTarget {
     data class Inherent(

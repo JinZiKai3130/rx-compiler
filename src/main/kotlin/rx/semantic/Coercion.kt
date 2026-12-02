@@ -67,6 +67,43 @@ internal fun requireAssignable(from: Type, to: Type, span: Span, what: String) {
 }
 
 /**
+ * 把使用点允许的类型调整翻译成 IR 需要执行的步骤。
+ *
+ * 返回 null = [from] 不能在该站点当作 [to] 使用（或还有 `?` 未定型）；
+ * 返回空列表 = identity（同型 / `!` 不产生值）。
+ *
+ * 除了 [assignable] 覆盖的引用弱化 / Box 解引用收敛，还支持
+ * “共享引用自动解引用”这一种运算符站点专用的调整：
+ * `x += &y` 里 RHS 的 `&i32` → `i32`（[AdjustmentStep.DEREF_REF]）。
+ * `REBORROW_MUT` 需要 place/权限上下文，仍然属于 receiver adjustment。
+ */
+internal fun planAdjustment(from: Type, to: Type): List<AdjustmentStep>? {
+    if (from == UnknownType || to == UnknownType) return null
+    if (assignable(from, to)) return adjustmentSteps(from, to)
+    if (from is RefType && !from.mutable && from.inner == to) {
+        return listOf(AdjustmentStep.DEREF_REF)
+    }
+    return null
+}
+
+private fun adjustmentSteps(from: Type, to: Type): List<AdjustmentStep> = when {
+    from == to -> emptyList()
+    from is RefType && to is RefType -> {
+        val head = if (!to.mutable && from.mutable) {
+            listOf(AdjustmentStep.MUT_REF_TO_SHARED)
+        } else {
+            emptyList()
+        }
+        head + adjustmentSteps(from.inner, to.inner)
+    }
+    // `&Box<...Box<T>> -> &T`：沿 Box 链逐层解引用；引用本身保留。
+    from is BoxType -> listOf(AdjustmentStep.DEREF_BOX) + adjustmentSteps(from.element, to)
+    // 经过 assignable 过滤后，剩下的只可能是 identity / `!`；
+    // `!` 不产生值，所以也不需要额外步骤。
+    else -> emptyList()
+}
+
+/**
  * 剥掉一层**共享**引用（`&T → T`）。
  *
  * 算术 / 位运算 / 移位 / 一元运算最多允许一层 `&`：

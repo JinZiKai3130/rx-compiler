@@ -31,6 +31,12 @@ import rx.ast.*
  * 15. 每个 loop/while 是否有 LoopInfo，resultType 已定型且具体？
  * 16. 每个 break/continue 是否指向正确的 LoopInfo？裸 break 的载荷是否为 ()？
  *
+ * Phase 6 负责“place 与 coercion”：
+ * 17. 每个记录的 adjustment 是否 from == expr.type，且 steps 与 planAdjustment 一致？
+ * 18. 每个 place 的 root/projection 链是否类型自洽，终点是否等于 expr.type？
+ * 19. 字段/下标/解引用表达式是否有 place 信息？
+ * 20. 方法 receiver 的 sourceType / targetSelfType / steps 是否自洽？
+ *
  * 两个例外：
  * - `CallExprNode.callee` 是“被调者 Path”，不是值位置；它的语义由调用目标表达，
  *   所以不要求 `callee.type`（但 Phase 2 仍要求它有 PathBinding）；
@@ -302,6 +308,7 @@ object SemanticModelVerifier {
          */
         private fun checkExpr(expr: ExprNode, valuePosition: Boolean = true) {
             if (valuePosition) requireConcreteType(expr)
+            checkExprAnnotations(expr)
 
             when (expr) {
                 is IntLitNode, is BoolLitNode, is UnitLitNode -> Unit
@@ -435,6 +442,245 @@ object SemanticModelVerifier {
                 }
 
                 else -> issue(expr.span, "unhandled expression ${expr::class.simpleName}")
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // place / coercion（Phase 6）
+        // ------------------------------------------------------------------
+
+        /** 检查节点上登记的 adjustment / place 是否与 AST 和类型自洽。 */
+        private fun checkExprAnnotations(expr: ExprNode) {
+            model.adjustmentOf(expr)?.let { checkAdjustment(expr, it) }
+
+            val place = model.placeOf(expr)
+            if (place != null) {
+                checkPlaceInfo(expr, place)
+            } else if (isPlaceExpression(expr)) {
+                issue(expr.span, "${expr::class.simpleName} has no place info")
+            }
+
+            if (expr is MethodCallExprNode) {
+                val target = model.methodTargetOrNull(expr)
+                if (target != null) checkMethodAdjustment(expr, target)
+            }
+        }
+
+        private fun isPlaceExpression(expr: ExprNode): Boolean = when (expr) {
+            is FieldExprNode, is IndexExprNode -> true
+            is UnaryExprNode -> expr.op == UnOp.DEREF
+            else -> false
+        }
+
+        private fun checkAdjustment(expr: ExprNode, adjustment: TypeAdjustment) {
+            val from = expr.type
+            if (from == null) {
+                issue(expr.span, "adjustment has no source expression type")
+                return
+            }
+            if (adjustment.from != from) {
+                issue(
+                    expr.span,
+                    "adjustment source ${adjustment.from} does not match expression type $from",
+                )
+            }
+            if (!isConcrete(adjustment.to)) {
+                issue(expr.span, "adjustment target is non-concrete: ${adjustment.to}")
+            }
+
+            // planAdjustment 是 model 侧调整步骤的唯一权威：它既覆盖普通
+            // assignable 引用弱化/Box 收敛，也覆盖 `&T -> T` 的运算符解引用。
+            val expected = planAdjustment(adjustment.from, adjustment.to)
+            if (expected == null) {
+                issue(
+                    expr.span,
+                    "adjustment ${adjustment.from} -> ${adjustment.to} has no planned steps",
+                )
+            } else if (adjustment.steps != expected) {
+                issue(
+                    expr.span,
+                    "adjustment steps ${adjustment.steps} do not match expected $expected",
+                )
+            }
+        }
+
+        /**
+         * 从 root 开始重走投影链，验证每一步类型都吻合，
+         * 且最终类型等于表达式自身的类型。
+         */
+        private fun checkPlaceInfo(expr: ExprNode, place: PlaceInfo) {
+            val exprType = expr.type
+            if (exprType == null) {
+                issue(expr.span, "place expression has no type")
+                return
+            }
+            if (place.type != exprType) {
+                issue(
+                    expr.span,
+                    "place type ${place.type} does not match expression type $exprType",
+                )
+            }
+
+            var current: Type = when (val root = place.root) {
+                is PlaceRoot.Local -> {
+                    if (root.symbol.owner == null) {
+                        issue(expr.span, "place root local '${root.symbol.name}' has no owner")
+                    }
+                    if (root.symbol.slot < 0) {
+                        issue(expr.span, "place root local '${root.symbol.name}' has no slot")
+                    }
+                    root.symbol.type
+                }
+
+                is PlaceRoot.Temporary -> {
+                    val type = root.expr.type
+                    if (type == null) {
+                        issue(expr.span, "temporary place root has no type")
+                        return
+                    }
+                    type
+                }
+            }
+
+            for (projection in place.projections) {
+                current = projectPlaceType(current, projection, expr.span) ?: return
+            }
+
+            if (current != place.type) {
+                issue(
+                    expr.span,
+                    "place projection ends at $current, recorded ${place.type}",
+                )
+            }
+        }
+
+        private fun projectPlaceType(
+            current: Type,
+            projection: Projection,
+            span: Span,
+        ): Type? = when (projection) {
+            is Projection.Field -> {
+                val struct = current as? StructType
+                if (struct == null) {
+                    issue(span, "field projection requires a struct, found $current")
+                    null
+                } else if (struct.name != projection.owner.name) {
+                    issue(
+                        span,
+                        "field projection owner ${projection.owner.name} does not match $current",
+                    )
+                    null
+                } else {
+                    val name = projection.owner.fields.keys.elementAtOrNull(projection.index)
+                    if (name == null) {
+                        issue(
+                            span,
+                            "field projection index ${projection.index} is out of range " +
+                                "for '${projection.owner.name}'",
+                        )
+                        null
+                    } else {
+                        projection.owner.fields.getValue(name)
+                    }
+                }
+            }
+
+            Projection.ArrayIndex -> {
+                val array = current as? ArrayType
+                if (array == null) {
+                    issue(span, "array index projection requires an array, found $current")
+                    null
+                } else {
+                    array.element
+                }
+            }
+
+            Projection.VecIndex -> {
+                val vec = current as? VecType
+                if (vec == null) {
+                    issue(span, "Vec index projection requires Vec, found $current")
+                    null
+                } else {
+                    vec.element
+                }
+            }
+
+            Projection.DerefRef -> {
+                val ref = current as? RefType
+                if (ref == null) {
+                    issue(span, "deref projection requires a reference, found $current")
+                    null
+                } else {
+                    ref.inner
+                }
+            }
+
+            Projection.DerefBox -> {
+                val box = current as? BoxType
+                if (box == null) {
+                    issue(span, "Box deref projection requires Box, found $current")
+                    null
+                } else {
+                    box.element
+                }
+            }
+        }
+
+        private fun checkMethodAdjustment(expr: MethodCallExprNode, target: MethodTarget) {
+            val adjustment = when (target) {
+                is MethodTarget.Inherent -> target.adjustment
+                is MethodTarget.DerivedClone -> target.adjustment
+                is MethodTarget.Builtin -> target.adjustment
+                is MethodTarget.ArrayLen -> target.adjustment
+                is MethodTarget.CloneFallback -> target.adjustment
+            }
+
+            if (adjustment.sourceType != expr.receiver.type) {
+                issue(
+                    expr.span,
+                    "receiver adjustment source ${adjustment.sourceType} does not match " +
+                        "receiver type ${expr.receiver.type}",
+                )
+            }
+            if (!isConcrete(adjustment.targetSelfType)) {
+                issue(
+                    expr.span,
+                    "receiver adjustment target is non-concrete: ${adjustment.targetSelfType}",
+                )
+            }
+
+            // CloneFallback 没有真实 self 实参，steps 只表示“到达被克隆值”的路径；
+            // 其类型本身可能等于 source（共享引用克隆），不做“必须 borrow”的要求。
+            if (target is MethodTarget.CloneFallback) return
+
+            val selfParam = when (target) {
+                is MethodTarget.Inherent -> target.signature.selfParam
+                is MethodTarget.DerivedClone -> target.signature.selfParam
+                is MethodTarget.Builtin -> target.signature.selfParam
+                is MethodTarget.ArrayLen -> SHARED_SELF
+                is MethodTarget.CloneFallback -> null
+            }
+            val actualSelf = if (selfParam?.byReference == true) {
+                RefType(selfParam.mutable, adjustment.targetSelfType)
+            } else {
+                adjustment.targetSelfType
+            }
+
+            if (adjustment.sourceType == actualSelf) {
+                val expected = if (selfParam?.byReference == true && selfParam.mutable) {
+                    listOf(ReceiverStep.REBORROW_MUT)
+                } else {
+                    emptyList()
+                }
+                if (adjustment.steps != expected) {
+                    issue(
+                        expr.span,
+                        "receiver adjustment steps ${adjustment.steps} " +
+                            "do not match expected $expected",
+                    )
+                }
+            } else if (adjustment.steps.isEmpty()) {
+                issue(expr.span, "receiver adjustment has no deref/borrow steps")
             }
         }
 
