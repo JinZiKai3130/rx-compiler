@@ -26,6 +26,11 @@ import rx.ast.*
  * 12. 每个 struct 是否有完整 layout，字段顺序/下标/offset 是否与声明一致？
  * 13. 每个常量是否有声明类型和求值结果，且值类型与声明类型一致？
  *
+ * Phase 5 负责“控制流”：
+ * 14. 每条语句是否有 stmtDiverges 记录？
+ * 15. 每个 loop/while 是否有 LoopInfo，resultType 已定型且具体？
+ * 16. 每个 break/continue 是否指向正确的 LoopInfo？裸 break 的载荷是否为 ()？
+ *
  * 两个例外：
  * - `CallExprNode.callee` 是“被调者 Path”，不是值位置；它的语义由调用目标表达，
  *   所以不要求 `callee.type`（但 Phase 2 仍要求它有 PathBinding）；
@@ -265,6 +270,10 @@ object SemanticModelVerifier {
         // ------------------------------------------------------------------
 
         private fun checkStmt(stmt: StmtNode) {
+            if (model.stmtDivergesOrNull(stmt) == null) {
+                issue(stmt.span, "statement has no divergence info")
+            }
+
             when (stmt) {
                 is LetNode -> {
                     stmt.declaredType?.let(::checkTypeRef)
@@ -373,9 +382,18 @@ object SemanticModelVerifier {
                     checkExpr(expr.index)
                 }
 
-                is ContinueExprNode -> Unit
+                is ContinueExprNode -> {
+                    if (model.continueTargetOrNull(expr) == null) {
+                        issue(expr.span, "continue has no target loop")
+                    }
+                }
 
-                is BreakExprNode -> expr.value?.let { checkExpr(it) }
+                is BreakExprNode -> {
+                    expr.value?.let { checkExpr(it) }
+                    if (model.breakTargetOrNull(expr) == null) {
+                        issue(expr.span, "break has no target loop")
+                    }
+                }
 
                 is ReturnExprNode -> expr.value?.let { checkExpr(it) }
 
@@ -384,11 +402,15 @@ object SemanticModelVerifier {
                     checkTypeRef(expr.targetType)
                 }
 
-                is LoopExprNode -> checkExpr(expr.block)
+                is LoopExprNode -> {
+                    checkExpr(expr.block)
+                    checkLoopInfo(expr, LoopKind.LOOP)
+                }
 
                 is WhileExprNode -> {
                     checkExpr(expr.condition)
                     checkExpr(expr.block)
+                    checkLoopInfo(expr, LoopKind.WHILE)
                 }
 
                 is IfExprNode -> {
@@ -419,6 +441,38 @@ object SemanticModelVerifier {
         // ------------------------------------------------------------------
         // 类型层
         // ------------------------------------------------------------------
+
+        /** 循环必须有持久 LoopInfo，且 break 目标/裸 break 载荷自洽。 */
+        private fun checkLoopInfo(node: ExprNode, expectedKind: LoopKind) {
+            val info = model.loopInfoOrNull(node)
+            if (info == null) {
+                issue(node.span, "${node::class.simpleName} has no loop info")
+                return
+            }
+
+            if (info.kind != expectedKind) {
+                issue(node.span, "loop kind mismatch: recorded ${info.kind}, expected $expectedKind")
+            }
+
+            val result = info.resultType
+            if (result == null) {
+                issue(node.span, "loop result type is not resolved")
+            } else if (!isConcrete(result)) {
+                issue(node.span, "loop result type is non-concrete: $result")
+            }
+
+            for (breakInfo in info.breaks) {
+                if (model.breakTargetOrNull(breakInfo.node) !== info) {
+                    issue(breakInfo.node.span, "break is not registered to its own loop")
+                }
+                if (breakInfo.node.value == null && breakInfo.valueType != UnitType) {
+                    issue(
+                        breakInfo.node.span,
+                        "bare break must carry (), found ${breakInfo.valueType}",
+                    )
+                }
+            }
+        }
 
         private fun checkTypeRef(ref: TypeRefNode) {
             val type = model.typeRefOrNull(ref)

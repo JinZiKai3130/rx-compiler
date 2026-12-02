@@ -209,7 +209,9 @@ class BodyChecker(private val ctx: SemanticContext) {
                 ctx.model.recordFunctionLet(function, local)
 
                 // 初始化器发散（如 `let x = loop {};`）会让后面的语句不可达。
-                return initType == NeverType || stmt.initializer.diverges
+                val diverges = initType == NeverType || stmt.initializer.diverges
+                ctx.model.recordStmtDiverges(stmt, diverges)
+                return diverges
             }
 
             is ExprStmtNode -> {
@@ -221,7 +223,9 @@ class BodyChecker(private val ctx: SemanticContext) {
                 }
                 // 发散不等于类型为 !：`{ loop {}; 42 };` 的类型是 i32，
                 // 但它发散，所以外层块的后续代码同样不可达。
-                return type == NeverType || stmt.expr.diverges
+                val diverges = type == NeverType || stmt.expr.diverges
+                ctx.model.recordStmtDiverges(stmt, diverges)
+                return diverges
             }
 
             else -> return false

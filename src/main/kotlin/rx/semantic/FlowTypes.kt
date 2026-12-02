@@ -46,6 +46,7 @@ enum class LoopKind {
  *
  * - [id] 在函数内唯一，IR 用它生成 label；
  * - [resultType] 是 `loop` 的 break 载荷合并结果；`while` 为 `()`；
+ *   循环体检查结束时才确定，所以是 var；accepted program 中非 null。
  * - [resultSlot] 由 IR 分配，用来存放带值 break 的结果；
  * - [breaks] 记录所有指向本循环的 break（嵌套循环的 break 不会混进来）。
  */
@@ -53,7 +54,7 @@ class LoopInfo(
     val id: Int,
     val kind: LoopKind,
     val node: ExprNode,
-    val resultType: Type?,
+    var resultType: Type?,
 ) {
     var resultSlot: Int = -1
 

@@ -118,9 +118,16 @@ class ExprChecker(
         }
         requireAssignable(condType, BoolType, node.condition.span, "while condition")
 
-        // 这里才进入循环体
+        // 这里才进入循环体；LoopInfo 是 break/continue 共同指向的持久目标。
+        val info = LoopInfo(
+            id = ctx.model.newLoopId(),
+            kind = LoopKind.WHILE,
+            node = node,
+            resultType = UnitType,
+        )
+        ctx.model.recordLoopInfo(node, info)
         ctx.loopStack.addLast(
-            LoopContext(acceptsValue = false, expected = expected, span = node.span)
+            LoopContext(info = info, acceptsValue = false, expected = expected, span = node.span)
         )
         try {
             val bodyType = body.checkBlock(node.block, UnitType)
@@ -134,7 +141,14 @@ class ExprChecker(
     }
 
     private fun checkLoop(node: LoopExprNode, expected: Type?): Type {
-        val loop = LoopContext(acceptsValue = true, expected = expected, span = node.span)
+        val info = LoopInfo(
+            id = ctx.model.newLoopId(),
+            kind = LoopKind.LOOP,
+            node = node,
+            resultType = null,           // 循环体检查结束后才能定型
+        )
+        ctx.model.recordLoopInfo(node, info)
+        val loop = LoopContext(info, acceptsValue = true, expected = expected, span = node.span)
         ctx.loopStack.addLast(loop)
         try {
             val bodyType = body.checkBlock(node.block, UnitType)
@@ -144,11 +158,12 @@ class ExprChecker(
         }
 
         var result: Type = NeverType
-        for (breakType in loop.breakTypes) {
-            result = join(result, breakType, node.span, "break values")
+        for (breakInfo in info.breaks) {
+            result = join(result, breakInfo.valueType, node.span, "break values")
         }
+        info.resultType = result
         // 没有 break ⇒ 永不结束；有 break 时，只有所有 break 载荷都发散才发散。
-        node.diverges = loop.breakDiverges.isEmpty() || loop.breakDiverges.all { it }
+        node.diverges = info.breaks.isEmpty() || info.breaks.all { it.diverges }
         return result
     }
 
@@ -165,19 +180,19 @@ class ExprChecker(
             loop.expected?.let {
                 requireAssignable(valueType, it, value.span, "break value")
             }
-            loop.breakTypes.add(valueType)
-            loop.breakDiverges.add(value.diverges)
+            loop.info.breaks += BreakInfo(node, valueType, value.diverges)
         } else {
-            // 裸 break 的隐式 () 载荷不发散。
-            loop.breakDiverges.add(false)
+            // 裸 break 的隐式载荷是 ()，不是“没有载荷”；这决定 loop 的结果类型。
+            loop.info.breaks += BreakInfo(node, UnitType, false)
         }
+        ctx.model.recordBreakTarget(node, loop.info)
         return NeverType
     }
 
     private fun checkContinue(node: ContinueExprNode): Type {
-        if (ctx.loopStack.isEmpty()) {
-            throw SemanticError(node.span, "`continue` outside a loop")
-        }
+        val loop = ctx.loopStack.lastOrNull()
+            ?: throw SemanticError(node.span, "`continue` outside a loop")
+        ctx.model.recordContinueTarget(node, loop.info)
         return NeverType
     }
 

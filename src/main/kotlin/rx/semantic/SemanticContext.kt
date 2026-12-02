@@ -133,18 +133,18 @@ class SemanticContext(
 /**
  * 一个活跃的循环（阶段 9）。
  *
+ * 它是**检查期状态**，不是 model 的一部分；真正的持久产物是 [LoopInfo]。
+ * - [info]：本循环的 model 记录；break/continue 目标都指向它；
  * - [acceptsValue] = true 表示 `loop`（可以 `break value` 并用载荷定型）；`while` 为 false。
  * - [expected] 来自外层目标类型（如 `let x: u32 = loop { ... }`），用来检查 break 载荷。
  * - [span] 指向循环本身，为空 break 列表之类的诊断用。
+ *
+ * break 载荷记录在 `info.breaks` 里，不在这里再存一份可变列表——
+ * 否则检查器和 model 容易不一致。
  */
 class LoopContext(
+    val info: LoopInfo,
     val acceptsValue: Boolean,
     val expected: Type?,
     val span: Span,
-) {
-    /** `loop` 收集到的所有 break 载荷类型；空 = 循环永不正常结束（`!`）。 */
-    val breakTypes: MutableList<Type> = mutableListOf()
-
-    /** 每个 break 载荷是否发散；裸 `break` 的隐式 `()` 载荷不算发散。 */
-    val breakDiverges: MutableList<Boolean> = mutableListOf()
-}
+)

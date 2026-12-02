@@ -17,11 +17,12 @@ import java.util.LinkedHashMap
  * - 查询方法在表项缺失时直接抛错：accepted program 的 model 必须是完整的，
  *   缺失说明语义阶段漏填，而不是 IR 该猜的东西。
  *
- * Phase 0–4 已建立：
+ * Phase 0–5 已建立：
  * - [structs] / [functions] / [constants] 按声明顺序的摘要；
  * - 类型侧表（`typeRefs`）、名字绑定侧表、局部变量表（id/owner/slot）；
- * - 常量值侧表（`constValues`）与结构体字节布局（`StructInfo.layout`）。
- * 控制流、place、derive 等侧表会在后续 Phase 填充；
+ * - 常量值侧表（`constValues`）与结构体字节布局（`StructInfo.layout`）；
+ * - 控制流侧表（`loopInfos` / `breakTargets` / `continueTargets` / `stmtDiverges`）。
+ * place、derive 等侧表会在后续 Phase 填充；
  * 在此之前，IR 还不应该消费完整 model 的对应部分。
  */
 class SemanticModel internal constructor(
@@ -91,15 +92,26 @@ class SemanticModel internal constructor(
 
     /** 取循环信息（`LoopExprNode` / `WhileExprNode`）。 */
     fun loopOf(node: ExprNode): LoopInfo =
-        tables.loopInfos[node] ?: error("SemanticModel: loop at ${node.span} has no info")
+        loopInfoOrNull(node) ?: error("SemanticModel: loop at ${node.span} has no info")
+
+    /** 取循环信息；不是循环或未登记时返回 null。 */
+    fun loopInfoOrNull(node: ExprNode): LoopInfo? = tables.loopInfos[node]
 
     /** `break` 指向哪个循环。 */
     fun breakTargetOf(node: BreakExprNode): LoopInfo =
-        tables.breakTargets[node] ?: error("SemanticModel: break at ${node.span} has no target loop")
+        breakTargetOrNull(node)
+            ?: error("SemanticModel: break at ${node.span} has no target loop")
+
+    /** `break` 目标；未登记时返回 null。 */
+    fun breakTargetOrNull(node: BreakExprNode): LoopInfo? = tables.breakTargets[node]
 
     /** `continue` 指向哪个循环。 */
     fun continueTargetOf(node: ContinueExprNode): LoopInfo =
-        tables.continueTargets[node] ?: error("SemanticModel: continue at ${node.span} has no target loop")
+        continueTargetOrNull(node)
+            ?: error("SemanticModel: continue at ${node.span} has no target loop")
+
+    /** `continue` 目标；未登记时返回 null。 */
+    fun continueTargetOrNull(node: ContinueExprNode): LoopInfo? = tables.continueTargets[node]
 
     /** place 信息；非 place 表达式返回 null。 */
     fun placeOf(expr: ExprNode): PlaceInfo? = tables.places[expr]
@@ -108,7 +120,10 @@ class SemanticModel internal constructor(
     fun adjustmentOf(expr: ExprNode): TypeAdjustment? = tables.adjustments[expr]
 
     /** 语句之后是否不可达；未记录时按 false 处理。 */
-    fun diverges(stmt: StmtNode): Boolean = tables.stmtDiverges[stmt] ?: false
+    fun diverges(stmt: StmtNode): Boolean = stmtDivergesOrNull(stmt) ?: false
+
+    /** 语句的发散信息；未记录时返回 null（供 verifier/调试使用）。 */
+    fun stmtDivergesOrNull(stmt: StmtNode): Boolean? = tables.stmtDiverges[stmt]
 
     /** 常量的求值结果；未求值时返回 null（供 verifier/调试使用）。 */
     fun constValueOrNull(symbol: ConstantSymbol): ConstValue? = tables.constValues[symbol]
@@ -209,6 +224,11 @@ internal data class DeriveKey(
  */
 class ModelBuilder {
     internal val tables = Tables()
+
+    /** 函数内唯一的循环编号；全局单调递增即可保证唯一性。 */
+    private var nextLoopId = 0
+
+    fun newLoopId(): Int = nextLoopId++
 
     // ---- 类型 ----
     fun recordTypeRef(ref: TypeRefNode, type: Type) =

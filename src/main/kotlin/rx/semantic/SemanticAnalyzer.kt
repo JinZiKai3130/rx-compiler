@@ -34,8 +34,9 @@ import rx.ast.CrateNode
  * Phase 1 补上了类型侧表（`typeRefs`）和表达式/块的类型写回；
  * Phase 2 补上了路径/调用/方法/字段/结构体字面量的名字绑定；
  * Phase 3 补上了局部变量身份（id/owner）和函数局部表 + slot；
- * Phase 4 补上了常量声明类型/值导出和结构体字节布局。
- * 控制流、place、derive 等侧表由后续 Phase 逐步填充。
+ * Phase 4 补上了常量声明类型/值导出和结构体字节布局；
+ * Phase 5 补上了 LoopInfo、break/continue 目标和 stmtDiverges。
+ * place、derive 等侧表由后续 Phase 逐步填充。
  *
  * 约定：fail-fast——第一个语义错误立即抛 [SemanticError]，CLI 捕获后 exit 1；
  * 因此只有 accepted program 才需要（也才会）返回完整的 model。

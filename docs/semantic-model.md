@@ -552,28 +552,34 @@ class FieldLayout(
 ### 3.6 控制流
 
 ```kotlin
-data class LoopInfo(
+class LoopInfo(
     val id: Int,                    // 函数内唯一
     val kind: LoopKind,             // LOOP / WHILE
     val node: ExprNode,             // LoopExprNode / WhileExprNode
-    val resultType: Type?,          // loop 的结果类型；while 为 Unit
+    var resultType: Type?,          // loop 检查结束后定型；while 为 Unit
     var resultSlot: Int = -1,       // IR 分配
 ) {
     val breaks: MutableList<BreakInfo> = mutableListOf()
 }
 
-data class BreakInfo(
+class BreakInfo(
     val node: BreakExprNode,
     val valueType: Type,            // 裸 break 为 UnitType
     val diverges: Boolean,
 )
 ```
 
+- `LoopContext` 是**检查期状态**，持有 `info: LoopInfo`；break 载荷直接记在 `info.breaks`，
+  不再在 context 里维护一份可变列表，避免检查器与 model 不一致；
 - `loopInfos[loopNode] = info`；
 - `breakTargets[breakNode] = info`；
 - `continueTargets[continueNode] = info`；
+- 裸 `break;` 的载荷是 `()`（[BreakInfo.valueType] = `UnitType`），因此
+  `loop { break; }` 的结果类型是 `()`，不是 `!`；
 - `return` 不需要单独侧表：`FunctionInfo` 提供返回类型；IR 维护当前函数的返回标签；
-- `stmtDiverges[stmt]` 由 `BodyChecker` 写入，IR 用来停止发射不可达指令；
+- `stmtDiverges[stmt]` 由 `BodyChecker` 对每条 `LetNode` / `ExprStmtNode` 写入：
+  `true` 表示求值完这条语句后不会正常继续（初始化器/表达式类型为 `!`，或表达式
+  `diverges == true`）；IR 用它决定是否在基本块末尾发射 `unreachable` / 跳过后续语句；
 - `ExprNode.diverges` 已有，IR 直接读。
 
 ### 3.7 place 与求值顺序
@@ -925,13 +931,38 @@ struct 的 align = 最大字段 align，size 向上取整到 align；空 struct 
 > 说明：`offset` / `size` 只是 IR 生成 GEP / alloca 的输入，不改变语义检查结果；
 > `bool` 的 4 字节与 `Vec` 的 4 字节句柄是当前 IR 约定（见 §9.4/§9.5）。
 
-### Phase 5：控制流
+### Phase 5：控制流（已完成，2026-12-02）
 
-- [ ] `LoopInfo` / `BreakInfo`。
-- [ ] `loopInfos` / `breakTargets` / `continueTargets`。
-- [ ] `stmtDiverges`。
-- [ ] 修正裸 `break` 的 `UnitType`（见 §7）。
-- [ ] 验收：`loops-and-jumps`、`blocks-if-and-never`、`unreachable-checks` 仍通过；model 中 break/continue 目标完整。
+- [x] `LoopInfo` / `BreakInfo`。
+- [x] `loopInfos` / `breakTargets` / `continueTargets`。
+- [x] `stmtDiverges`。
+- [x] 修正裸 `break` 的 `UnitType`（见 §7）。
+- [x] 验收：`loops-and-jumps`、`blocks-if-and-never`、`unreachable-checks` 仍通过；model 中 break/continue 目标完整。
+
+Phase 5 实际落地内容：
+
+| 文件 | 作用 |
+|---|---|
+| `semantic/FlowTypes.kt` | `LoopInfo.resultType` 改为 `var`（循环体检查完才定型） |
+| `semantic/SemanticContext.kt` | `LoopContext` 持有 `info: LoopInfo`，删除重复的 breakTypes/breakDiverges |
+| `semantic/ExprChecker.kt` | while/loop 创建并登记 `LoopInfo`；break/continue 记录目标；裸 break 载荷为 `()` |
+| `semantic/BodyChecker.kt` | 每条 let/表达式语句写 `stmtDiverges` |
+| `semantic/SemanticModel.kt` | `newLoopId()` 计数器 + `loopInfoOrNull` / `breakTargetOrNull` / `continueTargetOrNull` / `stmtDivergesOrNull` |
+| `semantic/SemanticModelVerifier.kt` | 检查 stmtDiverges、LoopInfo 定型、break/continue 目标、裸 break 的 `()` 载荷 |
+
+验证结果（本地语料）：
+
+- `tests/official/semantic`：accept **69/69** 通过 model 验证，reject **167/167** 仍正常拒绝；
+- `tests/official/codegen`：**60/60** 通过 model 验证；
+- 手工抽查（裸 break、嵌套 loop、while+continue）：
+  - `loop { break; }` → `result=()`、`break payload=()`；
+  - 外层 `loop { inner loop; break 7; }` → 外层 `result=i32`、内层 `result=()`，target 分别指向自己的 loop；
+  - `while` 的 `continue`/`break` 都指向同一个 while `LoopInfo`；
+  - `stmtDiverges` 对 `break;` 语句为 true，对含 break 的 loop 语句为 false；
+- `make compiler` 通过。
+
+> 说明：`stmtDiverges` 与 `ExprNode.diverges` 是两层信息：前者是“语句层是否可达”的持久记录，
+> 后者是“表达式是否发散”的类型检查副产物；IR 两者都会用到。
 
 ### Phase 6：coercion 与 place
 
