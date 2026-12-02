@@ -22,6 +22,12 @@ class BodyChecker(private val ctx: SemanticContext) {
 
     private val exprs = ExprChecker(ctx, this)
 
+    /** 当前正在检查的函数；局部变量登记需要它作为 model 的 key。 */
+    private var currentFunction: FnNode? = null
+
+    /** 当前函数对应的值符号；局部变量的 owner。 */
+    private var currentFunctionSymbol: FunctionSymbol? = null
+
     fun check(items: List<ItemNode>) {
         for (item in items) {
             when (item) {
@@ -48,6 +54,14 @@ class BodyChecker(private val ctx: SemanticContext) {
         return ctx.globals.lookupType(target.name) as? StructSymbol
     }
 
+    /** 顶层函数去全局作用域找；方法去所属 struct 的关联项表找。 */
+    private fun functionSymbolOf(node: FnNode, owner: StructSymbol?): FunctionSymbol? =
+        if (owner == null) {
+            ctx.globals.lookupValue(node.name) as? FunctionSymbol
+        } else {
+            owner.associatedValues[node.name] as? FunctionSymbol
+        }
+
     /**
      * [owner] 为 null = 顶层函数；非空 = impl 方法/关联函数。
      * 方法体里 `self` 是一个真正的局部绑定（类型来自签名：`S` / `&S` / `&mut S`），
@@ -58,41 +72,51 @@ class BodyChecker(private val ctx: SemanticContext) {
         val savedHasSelf = ctx.currentHasSelfParam
         val savedSelfType = ctx.currentSelfType
         val savedReturnType = ctx.currentReturnType
+        val savedFunction = currentFunction
+        val savedFunctionSymbol = currentFunctionSymbol
 
         // 进入新的一个scope
-        ctx.currentScope = ctx.globals.child()   // 函数作用域：放参数
+        ctx.currentScope = ctx.globals.child()   // 函数作用域：放 self/参数/let
         ctx.currentHasSelfParam = node.params.any { it is SelfParam }
         ctx.currentSelfType = owner
+        currentFunction = node
+        currentFunctionSymbol = functionSymbolOf(node, owner)
 
         try {
             ctx.currentReturnType =
                 node.returnType?.let { ctx.resolveType(it) } ?: UnitType
-            // 检查当前的参数是否是fnparam，并在当前的作用域中进行declare
-            for (param in node.params) {
-                if (param is FnParam) {
-                    ctx.currentScope.declareValue(
-                        LocalSymbol(
-                            name = param.name,
-                            mutable = param.mutable,
-                            type = ctx.resolveType(param.type),
-                            span = null,
-                        )
-                    )
-                }
-            }
 
+            // 槽位顺序固定为 self → 参数 → let，保证 IR 输出稳定。
             // `self` 也是局部绑定：类型由签名给出（S / &S / &mut S）。
             // 可写性看**类型**（`&mut S` 的字段可写），绑定本身不可再赋值。
             val selfParam = node.params.filterIsInstance<SelfParam>().firstOrNull()
             if (selfParam != null && owner != null) {
-                ctx.currentScope.declareValue(
-                    LocalSymbol(
-                        name = "self",
-                        mutable = selfParam.mutable && !selfParam.byReference,
-                        type = selfValueType(selfParam, owner),
-                        span = null,
-                    )
+                val local = LocalSymbol(
+                    id = ctx.model.newLocalId(node),
+                    name = "self",
+                    mutable = selfParam.mutable && !selfParam.byReference,
+                    type = selfValueType(selfParam, owner),
+                    span = null,
+                    owner = currentFunctionSymbol,
                 )
+                ctx.currentScope.declareValue(local)
+                ctx.model.recordFunctionSelf(node, local)
+            }
+
+            // 普通参数按源码顺序登记到函数作用域和 model。
+            for (param in node.params) {
+                if (param is FnParam) {
+                    val local = LocalSymbol(
+                        id = ctx.model.newLocalId(node),
+                        name = param.name,
+                        mutable = param.mutable,
+                        type = ctx.resolveType(param.type),
+                        span = null,
+                        owner = currentFunctionSymbol,
+                    )
+                    ctx.currentScope.declareValue(local)
+                    ctx.model.recordFunctionParam(node, local)
+                }
             }
 
             // 这里开始检查函数体，进入checkblock
@@ -108,6 +132,8 @@ class BodyChecker(private val ctx: SemanticContext) {
             ctx.currentHasSelfParam = savedHasSelf
             ctx.currentSelfType = savedSelfType
             ctx.currentReturnType = savedReturnType
+            currentFunction = savedFunction
+            currentFunctionSymbol = savedFunctionSymbol
         }
     }
 
@@ -166,15 +192,21 @@ class BodyChecker(private val ctx: SemanticContext) {
 
                 // 先建立 LocalSymbol，再登记到作用域和 model：
                 // - 作用域负责后续 PathExprNode 的名字解析；
-                // - model.letBindings 负责让 IR 从 LetNode 直接找到这个绑定。
+                // - letBindings 让 IR 从 LetNode 直接找到这个绑定；
+                // - recordFunctionLet 把它放进函数的局部表（后续分配 slot）。
+                val function = currentFunction
+                    ?: error("internal: let statement outside a function body")
                 val local = LocalSymbol(
+                    id = ctx.model.newLocalId(function),
                     name = stmt.name,
                     mutable = stmt.mutable,
                     type = declared ?: initType,
                     span = stmt.span,
+                    owner = currentFunctionSymbol,
                 )
                 ctx.currentScope.defineLocal(local)
                 ctx.model.recordLetBinding(stmt, local)
+                ctx.model.recordFunctionLet(function, local)
 
                 // 初始化器发散（如 `let x = loop {};`）会让后面的语句不可达。
                 return initType == NeverType || stmt.initializer.diverges

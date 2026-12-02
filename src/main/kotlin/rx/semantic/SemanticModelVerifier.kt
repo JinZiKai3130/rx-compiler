@@ -17,6 +17,11 @@ import rx.ast.*
  * 7. 每个 `StructLitNode` 是否解析到了 `StructSymbol`？
  * 8. 每个 `LetNode` 是否登记了 `LocalSymbol`？
  *
+ * Phase 3 负责“局部变量身份”：
+ * 9. 每个函数的 `locals` 是否有唯一且连续的 `id` / `slot`？
+ * 10. `params` / `selfLocal` 是否都在 `locals` 里？
+ * 11. 每个局部（包括路径引用到的局部）是否已经有 slot？
+ *
  * 两个例外：
  * - `CallExprNode.callee` 是“被调者 Path”，不是值位置；它的语义由调用目标表达，
  *   所以不要求 `callee.type`（但 Phase 2 仍要求它有 PathBinding）；
@@ -25,6 +30,7 @@ import rx.ast.*
  *
  * 只对 accepted program 有意义：reject 在语义阶段就抛错，不会构造 model。
  * 返回问题列表而不是直接抛异常，方便 `--verify-model` 一次报告多处问题。
+ * 注意：这里的检查是“语义阶段产物的后置条件”，不是第二次源码类型检查。
  */
 object SemanticModelVerifier {
 
@@ -52,6 +58,7 @@ object SemanticModelVerifier {
                     }
                     item.returnType?.let(::checkTypeRef)
                     checkExpr(item.body)
+                    checkFunctionLocals(item)
                 }
 
                 is ConstNode -> {
@@ -69,6 +76,62 @@ object SemanticModelVerifier {
             }
         }
 
+        /** 函数的局部表必须是完整的：id/slot 唯一且连续，self/参数都在 locals 里。 */
+        private fun checkFunctionLocals(fn: FnNode) {
+            val info = model.functionOrNull(fn)
+            if (info == null) {
+                issue(fn.span, "function '${fn.name}' has no semantic info")
+                return
+            }
+
+            val expectedParams = fn.params.count { it is FnParam }
+            if (info.params.size != expectedParams) {
+                issue(
+                    fn.span,
+                    "function '${fn.name}' has ${info.params.size} param symbol(s), " +
+                        "expected $expectedParams",
+                )
+            }
+
+            val hasSelf = fn.params.any { it is SelfParam }
+            if (hasSelf != (info.selfLocal != null)) {
+                issue(fn.span, "function '${fn.name}' self local mismatch")
+            }
+
+            val ids = info.locals.map { it.id }
+            if (ids.size != ids.toSet().size) {
+                issue(fn.span, "function '${fn.name}' has duplicate local ids: $ids")
+            }
+            if (ids != ids.indices.toList()) {
+                issue(fn.span, "function '${fn.name}' local ids are not contiguous: $ids")
+            }
+
+            val slots = info.locals.map { it.slot }
+            if (slots.any { it < 0 }) {
+                issue(fn.span, "function '${fn.name}' has unassigned local slot")
+            }
+            if (slots.size != slots.toSet().size) {
+                issue(fn.span, "function '${fn.name}' has duplicate local slots: $slots")
+            }
+            if (slots.isNotEmpty() && slots != slots.indices.toList()) {
+                issue(fn.span, "function '${fn.name}' local slots are not contiguous: $slots")
+            }
+
+            for (param in info.params) {
+                if (param !in info.locals) {
+                    issue(fn.span, "function '${fn.name}' param '${param.name}' is not in locals")
+                }
+            }
+            info.selfLocal?.let { self ->
+                if (self !in info.locals) {
+                    issue(fn.span, "function '${fn.name}' self is not in locals")
+                }
+            }
+            if (info.locals.any { it.owner == null }) {
+                issue(fn.span, "function '${fn.name}' has local without owner")
+            }
+        }
+
         // ------------------------------------------------------------------
         // 语句层
         // ------------------------------------------------------------------
@@ -78,8 +141,11 @@ object SemanticModelVerifier {
                 is LetNode -> {
                     stmt.declaredType?.let(::checkTypeRef)
                     checkExpr(stmt.initializer)
-                    if (model.letBindingOrNull(stmt) == null) {
+                    val local = model.letBindingOrNull(stmt)
+                    if (local == null) {
                         issue(stmt.span, "let binding has no local symbol")
+                    } else if (local.slot < 0) {
+                        issue(stmt.span, "let local '${local.name}' has no slot")
                     }
                 }
 
@@ -108,8 +174,11 @@ object SemanticModelVerifier {
                     expr.segments.forEach { segment ->
                         segment.genericArgs.forEach(::checkTypeRef)
                     }
-                    if (model.pathBindingOrNull(expr) == null) {
+                    val binding = model.pathBindingOrNull(expr)
+                    if (binding == null) {
                         issue(expr.span, "path has no binding")
+                    } else if (binding is PathBinding.LocalValue && binding.symbol.slot < 0) {
+                        issue(expr.span, "local '${binding.symbol.name}' has no slot")
                     }
                 }
 

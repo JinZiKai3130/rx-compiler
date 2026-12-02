@@ -17,10 +17,11 @@ import java.util.LinkedHashMap
  * - 查询方法在表项缺失时直接抛错：accepted program 的 model 必须是完整的，
  *   缺失说明语义阶段漏填，而不是 IR 该猜的东西。
  *
- * Phase 0 只搭框架：
- * - [structs] / [functions] / [constants] 已按声明顺序建立摘要；
- * - `StructInfo.layout`、`FunctionInfo.params/locals`、各绑定侧表会在后续 Phase 填充；
- * - 在此之前，IR 还不应该消费这个 model。
+ * Phase 0–3 已建立：
+ * - [structs] / [functions] / [constants] 按声明顺序的摘要；
+ * - 类型侧表（`typeRefs`）、名字绑定侧表、局部变量表（id/owner/slot）。
+ * 布局、控制流、place、derive 等侧表会在后续 Phase 填充；
+ * 在此之前，IR 还不应该消费完整 model 的对应部分。
  */
 class SemanticModel internal constructor(
     val globals: Scope,
@@ -119,8 +120,11 @@ class SemanticModel internal constructor(
 
     /** 由 `FnNode` 反查函数摘要。 */
     fun functionOf(node: FnNode): FunctionInfo =
-        tables.functionByNode[node]
+        functionOrNull(node)
             ?: error("SemanticModel: function '${node.name}' has no semantic info")
+
+    /** 由 `FnNode` 反查函数摘要；缺失时返回 null。 */
+    fun functionOrNull(node: FnNode): FunctionInfo? = tables.functionByNode[node]
 
     /** 由 `StructSymbol` 反查结构体摘要。 */
     fun structInfoOf(symbol: StructSymbol): StructInfo =
@@ -155,6 +159,10 @@ internal class Tables {
 
     // ---- 局部变量 ----
     val letBindings = IdentityHashMap<LetNode, LocalSymbol>()
+    val functionLocals = IdentityHashMap<FnNode, MutableList<LocalSymbol>>()
+    val functionParams = IdentityHashMap<FnNode, MutableList<LocalSymbol>>()
+    val functionSelfLocals = IdentityHashMap<FnNode, LocalSymbol>()
+    val nextLocalIds = IdentityHashMap<FnNode, Int>()
 
     // ---- 控制流 ----
     val stmtDiverges = IdentityHashMap<StmtNode, Boolean>()
@@ -216,6 +224,41 @@ class ModelBuilder {
     fun recordLetBinding(let: LetNode, symbol: LocalSymbol) =
         record(tables.letBindings, let, symbol, "let binding")
 
+    /** 分配函数内的下一个 LocalSymbol.id；顺序由 BodyChecker 的访问顺序决定。 */
+    fun newLocalId(fn: FnNode): Int {
+        val id = tables.nextLocalIds[fn] ?: 0
+        tables.nextLocalIds[fn] = id + 1
+        return id
+    }
+
+    /** 登记方法的 `self`；它总是函数局部表中的第一个符号。 */
+    fun recordFunctionSelf(fn: FnNode, symbol: LocalSymbol) {
+        check(tables.functionSelfLocals.put(fn, symbol) == null) {
+            "SemanticModel: function '${fn.name}' already has a self local"
+        }
+        tables.functionLocals.getOrPut(fn) { mutableListOf() }.add(symbol)
+    }
+
+    /** 登记一个普通参数（同时进入 params 和 locals）。 */
+    fun recordFunctionParam(fn: FnNode, symbol: LocalSymbol) {
+        tables.functionParams.getOrPut(fn) { mutableListOf() }.add(symbol)
+        tables.functionLocals.getOrPut(fn) { mutableListOf() }.add(symbol)
+    }
+
+    /** 登记一个 `let` 局部（只进入 locals；LetNode → LocalSymbol 由 recordLetBinding 负责）。 */
+    fun recordFunctionLet(fn: FnNode, symbol: LocalSymbol) {
+        tables.functionLocals.getOrPut(fn) { mutableListOf() }.add(symbol)
+    }
+
+    /** 函数局部表，顺序 = self → 参数 → let（= slot 顺序）。 */
+    fun functionLocalsOf(fn: FnNode): List<LocalSymbol> =
+        tables.functionLocals[fn] ?: emptyList()
+
+    fun functionParamsOf(fn: FnNode): List<LocalSymbol> =
+        tables.functionParams[fn] ?: emptyList()
+
+    fun functionSelfLocalOf(fn: FnNode): LocalSymbol? = tables.functionSelfLocals[fn]
+
     // ---- 控制流 ----
     fun recordStmtDiverges(stmt: StmtNode, diverges: Boolean) =
         record(tables.stmtDiverges, stmt, diverges, "statement divergence")
@@ -248,7 +291,7 @@ class ModelBuilder {
      *
      * Phase 0 只建立“声明摘要”：
      * - struct：symbol + 字段名→下标（布局留给 Phase 4）；
-     * - function：symbol + node + owner + mangled name + 已有签名（局部变量留给 Phase 3）；
+     * - function：symbol + node + owner + mangled name + 已有签名 + 局部表；
      * - constant：symbol + owner + 已求值结果（ConstEval 已经在阶段 4 跑过）。
      *
      * 遍历顺序就是 `crate.items` / `impl.items` 的声明顺序，保证 model 的列表稳定。
@@ -282,6 +325,9 @@ class ModelBuilder {
                 owner = owner,
                 mangledName = Mangler.functionName(owner?.name, node.name),
                 signature = symbol.signature,
+                params = functionParamsOf(node).toList(),
+                selfLocal = functionSelfLocalOf(node),
+                locals = functionLocalsOf(node).toList(),
             )
             functions += info
             record(tables.functionByNode, node, info, "function info")

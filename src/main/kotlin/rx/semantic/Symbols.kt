@@ -53,12 +53,23 @@ class ConstantSymbol(
     val owner: StructSymbol? = null,   // 顶层常量 = null；impl 里 = 所属 struct
 ) : Symbol
 
-/** 局部变量与函数参数（值名字空间）。[type] = 绑定类型，[span] = 声明处。 */
+/**
+ * 局部变量与函数参数（值名字空间）。
+ *
+ * Phase 3 起它不只是“作用域里的临时条目”，而是 IR 能消费的持久符号：
+ * - [id]：函数内唯一编号；shadowing 产生的同名变量靠它区分；
+ * - [owner]：所属函数；顶层/关联函数都有 FunctionSymbol；
+ * - [slot]：函数内第几个局部（self → 参数 → let），由 [SlotAllocator] 分配；
+ *   具体栈偏移由 IR 根据布局计算，不在这里。
+ */
 class LocalSymbol(
+    val id: Int,
     override val name: String,
     val mutable: Boolean,
     val type: Type,
     val span: Span?,
+    val owner: FunctionSymbol?,
+    var slot: Int = -1,
 ) : Symbol
 
 // 包含i32、Box等等

@@ -46,8 +46,8 @@ class StructInfo(
  * - [owner] 非空表示这是 impl 里的方法/关联函数；
  * - [mangledName] 是 IR 里唯一的符号名（顶层 `rx$f`，方法 `rx$S$f`）；
  * - [signature] 在 `FunctionResolver` 之后可用；
- * - [params] / [selfLocal] / [locals] 在 Phase 3 填充；
- *   现在保持空列表，表示“尚未登记局部变量”，而不是“没有参数”。
+ * - [params] / [selfLocal] / [locals] 在 Phase 3 填充：
+ *   `locals` 的顺序就是 slot 顺序（self → 参数 → let）。
  */
 class FunctionInfo(
     val symbol: FunctionSymbol,

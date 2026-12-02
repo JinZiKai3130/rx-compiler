@@ -448,6 +448,24 @@ class LocalSymbol(
 - 每个 `let` → `LocalSymbol`；
 - 每个函数 → `FunctionInfo.locals`。
 
+#### 3.3.4 与 Rust 局部变量/槽位的对应
+
+Phase 3 对应 Rust 编译器里“局部绑定身份 + 局部声明编号”的部分，不是寄存器分配：
+
+| Rx 侧 | Rust/rustc 侧 | 说明 |
+|---|---|---|
+| `LocalSymbol.id` | `HirId`（局部 `Res::Local`） | 区分 shadowing 后的同名绑定 |
+| `PathBinding.LocalValue` | `Res::Local(HirId)` | 每个路径使用点指向具体绑定 |
+| `FunctionInfo.locals` | MIR `Body.local_decls` | 函数内所有局部声明（self/参数/let） |
+| `LocalSymbol.slot` | MIR `Local` 下标 | 函数内第几个局部；栈偏移由 IR 再算 |
+| `SlotAllocator` | MIR 构建时的局部编号 | 不是寄存器分配，也不做生命周期分析 |
+
+不包含：
+
+- 借用检查 / 生命周期分析（`rustc_borrowck`）；
+- MIR 优化（`rustc_mir_transform`）；
+- 寄存器分配（这是后续代码生成阶段的事）。
+
 ### 3.4 常量
 
 - 把 `ConstEval.ConstValue` 提升为顶层 `ConstValue`（或在 `ConstEval` 中公开只读访问器）。
@@ -815,7 +833,7 @@ Phase 1 实际落地内容：
 - [x] `FieldExprNode → FieldAccess`（字段声明顺序下标）。
 - [x] `StructLitNode → StructSymbol`（包括 `Self { ... }`）。
 - [x] `LetNode → LocalSymbol`。
-- [ ] `FunctionInfo.params/selfLocal/locals`：Phase 0 已建立摘要，具体的局部符号登记留到 Phase 3。
+- [x] `FunctionInfo.params/selfLocal/locals`：Phase 3 已完成局部符号登记。
 - [x] 验收：`ModelVerifier` 的绑定部分通过。
 
 Phase 2 实际落地内容：
@@ -837,13 +855,38 @@ Phase 2 实际落地内容：
 
 > 说明：`MethodTarget.adjustment.steps` 在 Phase 2 先留空；目标种类（inherent / derived / builtin / array len / clone fallback）已经正确，Phase 6 再补精确的 deref/autoref 链。`PathBinding` 对常量路径也适用，因为 `ConstEval` 同样是一个名字解析点。
 
-### Phase 3：局部变量与槽位
+### Phase 3：局部变量与槽位（已完成，2026-12-01）
 
-- [ ] `LocalSymbol` 增加 `id` / `owner` / `slot`。
-- [ ] `FunctionInfo.params` / `selfLocal` / `locals`。
-- [ ] `SlotAllocator`。
-- [ ] shadowing 测试：`tests/official/semantic/names-and-shadowing/acc-shadowing...`。
-- [ ] 验收：同一函数内 id/slot 唯一；`letBindings` 全部存在。
+- [x] `LocalSymbol` 增加 `id` / `owner` / `slot`。
+- [x] `FunctionInfo.params` / `selfLocal` / `locals`。
+- [x] `SlotAllocator`。
+- [x] shadowing 测试：`tests/official/semantic/names-and-shadowing/acc-shadowing...`。
+- [x] 验收：同一函数内 id/slot 唯一；`letBindings` 全部存在。
+
+Phase 3 实际落地内容：
+
+| 文件 | 作用 |
+|---|---|
+| `semantic/Symbols.kt` | `LocalSymbol` 增加 `id` / `owner` / `slot` |
+| `semantic/BodyChecker.kt` | self → 参数 → let 依次创建 `LocalSymbol`；登记到作用域、`letBindings` 和函数局部表 |
+| `semantic/SemanticModel.kt` | `ModelBuilder` 增加 `newLocalId` / `recordFunctionSelf` / `recordFunctionParam` / `recordFunctionLet` / `functionLocalsOf`；`FunctionInfo` 构建时填入 params/selfLocal/locals |
+| `semantic/SlotAllocator.kt` | 按 self → 参数 → let 的顺序分配 `slot = 0..n-1` |
+| `semantic/SemanticAnalyzer.kt` | BodyChecker 之后调用 `SlotAllocator` |
+| `semantic/SemanticModelVerifier.kt` | 检查 id/slot 唯一且连续、self/参数在 locals 中、局部有 slot |
+
+槽位顺序固定为：
+
+```
+self → 参数（源码顺序）→ let（声明顺序）
+```
+
+验证结果（本地语料）：
+
+- `tests/official/semantic`：accept **69/69** 通过 model 验证，reject **167/167** 仍正常拒绝；
+- `tests/official/codegen`：**60/60** 通过 model 验证；
+- `make compiler` 通过。
+
+> 说明：`slot` 只是“函数内第几个局部”，不是最终栈偏移；具体偏移由 IR 根据类型布局计算。Phase 3 也不做寄存器分配。
 
 ### Phase 4：常量与布局
 
