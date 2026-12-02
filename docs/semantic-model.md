@@ -388,15 +388,21 @@ data class FieldAccess(
 
 #### 3.2.8 名称 mangling
 
-建议在 `FunctionInfo` 创建时确定：
+Phase 7 实际规则（集中在 `Mangler`）：
 
 - 顶层函数：`rx$<name>`；
 - 方法：`rx$<Struct>$<method>`；
-- 内建/运行时：`rx$builtin$<...>`；
+- derive `Clone` / `Copy`：`rx$<Struct>$__derive$clone`；
+- derive `PartialEq` / `Eq`：`rx$<Struct>$__derive$partial_eq`（`Eq` 复用同一符号）；
 - 用户 `main`：`rx$main`；
-- 导出入口：`main`（C ABI 包装，返回 `i32`）。
+- 导出入口：`main`（C ABI 包装，调用 `rx$main` 后返回 0）。
 
-`$` 在 LLVM 标识符中可用；若担心转义，也可用 `.`。规则集中在一个 `Mangler` 对象里，IR 不自己拼名字。
+`$` 在 LLVM 标识符中可用，且用户源码标识符里不会出现，避免与用户函数重名。
+derive 方法带 `__derive` 段，专门避免与用户显式定义的 `clone` / `eq` 撞名
+（`generated clones bypass dot lookup` 用例依赖这一点）。
+
+外部 C/REIMU 符号（`printf` / `scanf` / `malloc` / `free`）和入口 ABI 不放在
+`Mangler`，而放在 `RuntimeNames`；IR 不自己拼名字。
 
 #### 3.2.9 与 Rust 名字解析的对应
 
@@ -655,11 +661,17 @@ class DerivedMethodInfo(
 )
 ```
 
-- `GlobalConstraints` 目前做 derive 能力检查；扩展它（或新增 `DerivePlanner`）生成 `DerivedMethodInfo`：
-  - `Clone`：为 struct 生成类型定向的 clone；
-  - `PartialEq`：为 struct 生成逐字段比较；
-  - `Eq`：没有新操作，仍用 `PartialEq`；
-- 生成规则：
+Phase 7 由 `DerivePlanner` 填充（`GlobalConstraints` 先保证 derive 能力合法）：
+
+- `Clone` / `Copy` → 一个 `Derive.CLONE` 计划：
+  - 名字 `rx$<Struct>$__derive$clone`；
+  - 签名 `clone(&self) -> Self`；
+  - `Copy` 复用同一个计划，IR 可根据 `isCopy(owner)` 退化成按位复制。
+- `PartialEq` / `Eq` → 一个 `Derive.PARTIAL_EQ` 计划：
+  - 名字 `rx$<Struct>$__derive$partial_eq`；
+  - 签名 `partial_eq(&self, &Self) -> bool`；
+  - `Eq` 额外记录一个 `Derive.EQ` 计划，mangled name 与签名和 `PartialEq` 完全相同（别名，不生成新符号）。
+- 生成规则（IR 阶段执行）：
   - 逐字段按**字段类型**递归，不通过名字查找；
   - `Box<T>` / `Vec<T>` 递归到元素类型；
   - 标量、共享引用按位复制/比较；
@@ -667,7 +679,8 @@ class DerivedMethodInfo(
 - 名字竞争：
   - 显式 `Type::clone(&x)` 优先选择用户定义的关联方法（规范：inherent 优先）；
   - 点调用 `.clone()` 如果用户方法和 derived 方法竞争，属于 UB，测试排除；
-  - 但 struct 的 derived clone 在克隆字段时必须用 derived 规则，绕过用户定义的 `clone`（官方用例 `generated clones bypass dot lookup`）。
+  - struct 的 derived clone 在克隆字段时必须用 derived 规则，绕过用户定义的 `clone`（官方用例 `generated clones bypass dot lookup`）；
+  - 因此 derive 方法的 mangled name 带 `__derive` 段，和用户方法 `rx$S$clone` 不冲突。
 
 ### 3.9 运行时/内建映射
 
@@ -678,10 +691,21 @@ enum class BuiltinMethodKind {
 }
 ```
 
+Phase 7 的 `RuntimeNames` 是外部符号的唯一字典：
+
 - `BuiltinFunctionSymbol`（`print_i32` / `println_i32` / `get_i32`）在 model 里保留签名；
-- IR 通过 `RuntimeNames` 映射到 `printf` / `scanf` / `malloc`；
+- IR 通过 `RuntimeNames.builtinFunction(name)` 映射：
+  - `print_i32` / `println_i32` → `printf`；
+  - `get_i32` → `scanf`；
+  - 格式串由 `RuntimeNames.builtinFormat(name)` 提供；
+- `Box` / `Vec` 的堆分配映射到 `malloc` / `free`；
+- `Mangler` 负责编译器内部生成的符号（用户函数、方法、derive 方法），
+  `RuntimeNames` 负责外部 C/REIMU 符号，两者不混用；
+- 入口约定集中在 `RuntimeNames`：
+  - 用户 main 的 mangled name 是 `rx$main`（由 `Mangler.functionName` 生成）；
+  - 最终导出 `main` wrapper，返回类型 `i32`，调用 `rx$main` 后返回 0；
 - `Vec` / `Box` 的 clone/equality/push/remove 可以按元素类型单态化生成辅助函数，名字由 `Mangler` 统一生成；
-- 所有运行时符号名集中管理，IR 不散落字符串。
+- IR 不散落字符串。
 
 ---
 
@@ -705,6 +729,7 @@ fun analyze(crate: CrateNode): SemanticModel {
     LayoutPass(ctx).run(crate.items)               // StructInfo.layout
     BodyChecker(ctx).check(crate.items)            // 局部变量 / letBindings / stmtDiverges
     SlotAllocator(ctx).assign(crate.items)         // LocalSymbol.slot
+    DerivePlanner(ctx).run(crate.items)            // DerivedMethodInfo + 符号名
     return builder.build(crate, ctx.globals, ctx.constEval)   // 只读 model
 }
 ```
@@ -717,11 +742,12 @@ fun analyze(crate: CrateNode): SemanticModel {
 | `EntryChecker` | `entry: FnNode`（或 main 符号） |
 | `ConstEval` | `constValues` |
 | `StructResolver` | `typeRefs`（字段类型）、`StructSymbol.fields` |
-| `LayoutPass` | `StructInfo.layout` / `fieldIndex` |
 | `FunctionResolver` | `FunctionSignature`、`FunctionInfo`（params/self） |
-| `GlobalConstraints` | `DerivedMethodInfo` |
+| `GlobalConstraints` | 递归布局有限大小、derive 能力 |
+| `LayoutPass` | `StructInfo.layout` / `fieldIndex` |
 | `BodyChecker` | `letBindings`、`FunctionInfo.locals`、`stmtDiverges` |
 | `SlotAllocator` | `LocalSymbol.slot` |
+| `DerivePlanner` | `DerivedMethodInfo` / `derivedMethods`、derive 方法 mangled name |
 | `ExprChecker` | `pathBindings` / `callTargets` / `methodTargets` / `fieldAccesses` / `structLiterals` / `adjustments` / `loopInfos` / `breakTargets` / `continueTargets` / `places` |
 
 > `ExprChecker` 在 `BodyChecker` 内部运行，所以它的记录发生在最后一行之前。
@@ -745,7 +771,10 @@ fun analyze(crate: CrateNode): SemanticModel {
 11. 所有 `ConstNode` 有 `declaredType` 和 `ConstValue`，且二者类型一致；
 12. 所有可达的 `TypeRefNode` 有 `typeRefs`；
 13. `entry` 是非空、顶层、签名合法的函数；
-14. 同一个 key 被重复记录时，值必须一致（`ModelBuilder.record` 里 assert）。
+14. 同一个 key 被重复记录时，值必须一致（`ModelBuilder.record` 里 assert）；
+15. 带 `Clone`/`Copy` 的 struct 有 `DerivedMethodInfo(CLONE)`，带 `PartialEq`/`Eq` 的有
+    `DerivedMethodInfo(PARTIAL_EQ)`，`Eq` 复用 `PartialEq` 的符号；
+16. `entry.mangledName == "rx$main"`；外部运行时符号通过 `RuntimeNames` 获取。
 
 实现：
 
@@ -1021,12 +1050,52 @@ identity 不写表。`REBORROW_MUT` 只由方法 receiver 解析产生。
   - `make().field` → root `Temporary(make())` + `[Field(...)]`；
 - `make compiler` 通过。
 
-### Phase 7：derive 与运行时映射
+### Phase 7：derive 与运行时映射（已完成，2026-12-02）
 
-- [ ] `DerivedMethodInfo`。
-- [ ] `Mangler` / `RuntimeNames`。
-- [ ] `main` wrapper 约定。
-- [ ] 验收：`copy-clone-and-equality`、`trait-dispatch-and-reference-equality` 相关语义用例仍通过。
+- [x] `DerivedMethodInfo`。
+- [x] `Mangler` / `RuntimeNames`。
+- [x] `main` wrapper 约定。
+- [x] 验收：`copy-clone-and-equality`、`trait-dispatch-and-reference-equality` 相关语义用例仍通过。
+
+Phase 7 实际落地内容：
+
+| 文件 | 作用 |
+|---|---|
+| `semantic/DerivePlanner.kt` | 为 `Clone`/`Copy` 记录 `CLONE` 方法计划；为 `PartialEq`/`Eq` 记录 `PARTIAL_EQ` 计划；`Eq` 额外记录同名同签名的 `EQ` 别名 |
+| `semantic/RuntimeNames.kt` | 外部运行时符号字典：`printf` / `scanf` / `malloc` / `free`、I/O 格式串、`main` wrapper 常量 |
+| `semantic/SemanticModel.kt` | `Mangler` 增加 `derivedMethodName`（derive 方法带 `__derive` 段） |
+| `semantic/SemanticAnalyzer.kt` | 新增阶段 11 `DerivePlanner` |
+| `semantic/SemanticModelVerifier.kt` | 校验 derive 方法的 owner/trait/名字/签名、`Eq` 复用 `PartialEq` 符号、用户 main 为 `rx$main` |
+| `semantic/ModelTypes.kt` | `DerivedMethodInfo` 注释更新：`Copy` 复用 `CLONE`，`Eq` 复用 `PARTIAL_EQ` |
+
+derive 方法名：
+
+- `Clone` / `Copy`：`rx$<Struct>$__derive$clone`；
+- `PartialEq`：`rx$<Struct>$__derive$partial_eq`；
+- `Eq`：与 `PartialEq` 相同的符号，不新增名字。
+
+这样用户显式写的 `impl S { fn clone(...) }`（`rx$S$clone`）与 derive 生成的
+clone 不会撞名，`generated clones bypass dot lookup` 可以正确区分两者。
+
+运行时/入口约定：
+
+- 用户 `main` → `rx$main`；
+- 导出 `main` wrapper 返回 `i32`，调用 `rx$main` 后返回 0；
+- `print_i32` / `println_i32` → `printf`，`get_i32` → `scanf`；
+- `Box` / `Vec` 分配 → `malloc` / `free`；
+- 这些外部名字只从 `RuntimeNames` 获取。
+
+验证结果（本地语料）：
+
+- `tests/official/semantic`：accept **69/69**，reject **167/167**；
+- accepted 语义与 codegen 用例 `--verify-model`：**0 model 失败**；
+- 手工抽查 `copy-clone-and-equality` / `trait-dispatch-and-reference-equality`：
+  - `Pair`（`Clone, Copy, PartialEq, Eq`）→ `CLONE`、`PARTIAL_EQ`、`EQ` 三个计划；
+  - `Inner` 同时有用户 `clone` 和 derive clone → 符号分别是 `rx$Inner$clone`
+    与 `rx$Inner$__derive$clone`；
+  - `Outer` 的 derive 计划名字/签名正确；
+  - `entry.mangledName = rx$main`；
+- `make compiler` 通过。
 
 ### Phase 8：语义规则修正
 

@@ -76,10 +76,13 @@ class ConstantInfo(
 )
 
 /**
- * derive 生成的方法计划（Phase 7 填充）。
+ * derive 生成的方法计划（Phase 7 由 [DerivePlanner] 填充）。
  *
- * 语义阶段只记录“要为哪个类型生成哪个 trait 的哪种方法”，
- * 具体指令由 IR 按字段布局生成。
+ * 语义阶段只记录“要为哪个类型生成哪个 trait 的哪种方法、叫什么名字、
+ * 签名是什么”，具体指令由 IR 按字段布局生成。
+ *
+ * - `Copy` 复用 `CLONE` 的计划；
+ * - `Eq` 复用 `PARTIAL_EQ` 的 mangled name 与签名。
  */
 class DerivedMethodInfo(
     val owner: StructSymbol,

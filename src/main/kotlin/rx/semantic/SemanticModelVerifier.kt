@@ -37,6 +37,11 @@ import rx.ast.*
  * 19. 字段/下标/解引用表达式是否有 place 信息？
  * 20. 方法 receiver 的 sourceType / targetSelfType / steps 是否自洽？
  *
+ * Phase 7 负责“derive 与运行时映射”：
+ * 21. 每个带 Clone/Copy 的 struct 是否有 CLONE 方法计划，签名/名字是否正确？
+ * 22. 每个带 PartialEq/Eq 的 struct 是否有 PARTIAL_EQ 计划，EQ 是否复用同一符号？
+ * 23. 用户 main 的入口符号是否是 `rx$main`？
+ *
  * 两个例外：
  * - `CallExprNode.callee` 是“被调者 Path”，不是值位置；它的语义由调用目标表达，
  *   所以不要求 `callee.type`（但 Phase 2 仍要求它有 PathBinding）；
@@ -63,6 +68,8 @@ object SemanticModelVerifier {
             crate.items.forEach(::checkItem)
             checkStructInfos()
             checkConstantInfos()
+            checkDerivedMethods()
+            checkEntryMangling()
         }
 
         private fun checkItem(item: ItemNode) {
@@ -268,6 +275,125 @@ object SemanticModelVerifier {
                 if (model.constValueOrNull(info.symbol) == null) {
                     issue(span, "constant '$name' is missing from constValues")
                 }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // derive 与运行时映射（Phase 7）
+        // ------------------------------------------------------------------
+
+        private fun checkDerivedMethods() {
+            for (info in model.structs) {
+                val symbol = info.symbol
+                val derives = symbol.node.derives.toSet()
+                val selfType = StructType(symbol.name, symbol.node)
+
+                if (Derive.CLONE in derives || Derive.COPY in derives) {
+                    checkDerivedMethod(
+                        symbol = symbol,
+                        trait = Derive.CLONE,
+                        expectedParams = emptyList(),
+                        expectedReturn = selfType,
+                    )
+                }
+
+                if (Derive.PARTIAL_EQ in derives || Derive.EQ in derives) {
+                    val partialEq = checkDerivedMethod(
+                        symbol = symbol,
+                        trait = Derive.PARTIAL_EQ,
+                        expectedParams = listOf(RefType(false, selfType)),
+                        expectedReturn = BoolType,
+                    )
+
+                    if (Derive.EQ in derives) {
+                        val eq = checkDerivedMethod(
+                            symbol = symbol,
+                            trait = Derive.EQ,
+                            expectedParams = listOf(RefType(false, selfType)),
+                            expectedReturn = BoolType,
+                        )
+                        if (partialEq != null && eq != null &&
+                            partialEq.mangledName != eq.mangledName
+                        ) {
+                            issue(
+                                symbol.node.span,
+                                "derived Eq for '${symbol.name}' must reuse the " +
+                                    "PartialEq symbol '${partialEq.mangledName}'",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun checkDerivedMethod(
+            symbol: StructSymbol,
+            trait: Derive,
+            expectedParams: List<Type>,
+            expectedReturn: Type,
+        ): DerivedMethodInfo? {
+            val info = model.derivedOf(symbol, trait)
+            val span = symbol.node.span
+            if (info == null) {
+                issue(span, "struct '${symbol.name}' is missing derived ${traitName(trait)} method")
+                return null
+            }
+
+            if (info.owner !== symbol) {
+                issue(span, "derived ${traitName(trait)} has the wrong owner")
+            }
+            if (info.trait != trait) {
+                issue(
+                    span,
+                    "derived method trait mismatch: recorded ${info.trait}, expected $trait",
+                )
+            }
+
+            val expectedName = Mangler.derivedMethodName(symbol.name, trait)
+            if (info.mangledName != expectedName) {
+                issue(
+                    span,
+                    "derived ${traitName(trait)} has name '${info.mangledName}', " +
+                        "expected '$expectedName'",
+                )
+            }
+
+            val signature = info.signature
+            if (signature.selfParam != SHARED_SELF) {
+                issue(span, "derived ${traitName(trait)} must take &self")
+            }
+            if (signature.paramTypes != expectedParams) {
+                issue(
+                    span,
+                    "derived ${traitName(trait)} params ${signature.paramTypes}, " +
+                        "expected $expectedParams",
+                )
+            }
+            if (signature.returnType != expectedReturn) {
+                issue(
+                    span,
+                    "derived ${traitName(trait)} returns ${signature.returnType}, " +
+                        "expected $expectedReturn",
+                )
+            }
+            return info
+        }
+
+        private fun traitName(trait: Derive): String = when (trait) {
+            Derive.COPY -> "Copy"
+            Derive.CLONE -> "Clone"
+            Derive.PARTIAL_EQ -> "PartialEq"
+            Derive.EQ -> "Eq"
+        }
+
+        private fun checkEntryMangling() {
+            val entry = model.entry ?: return
+            if (entry.mangledName != Mangler.functionName(null, "main")) {
+                issue(
+                    entry.node.span,
+                    "user main mangled name is '${entry.mangledName}', expected " +
+                        "'${Mangler.functionName(null, "main")}'",
+                )
             }
         }
 

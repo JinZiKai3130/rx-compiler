@@ -25,6 +25,7 @@ import rx.ast.CrateNode
  * | 8 | [LayoutPass]        | 结构体布局：字段 offset / size / align（Phase 4）      |
  * | 9 | [BodyChecker]       | 函数体名字解析 + 表达式检查                             |
  * | 10| [SlotAllocator]     | 局部变量 slot（self → 参数 → let）                     |
+ * | 11| [DerivePlanner]     | derive 方法计划 + 唯一符号名（Phase 7）                |
  *
  * 阶段顺序是硬约束：2 必须在 4/5/6/9 之前（关联项在那里登记），
  * 5/6 必须在 9 之前（body 检查要用字段表和签名）。
@@ -36,8 +37,8 @@ import rx.ast.CrateNode
  * Phase 3 补上了局部变量身份（id/owner）和函数局部表 + slot；
  * Phase 4 补上了常量声明类型/值导出和结构体字节布局；
  * Phase 5 补上了 LoopInfo、break/continue 目标和 stmtDiverges；
- * Phase 6 补上了 place 侧表、coercion 站点和 method receiver 调整链。
- * derive 等侧表由后续 Phase 逐步填充。
+ * Phase 6 补上了 place 侧表、coercion 站点和 method receiver 调整链；
+ * Phase 7 补上了 derive 方法计划、内部 mangling 和运行时符号表。
  *
  * 约定：fail-fast——第一个语义错误立即抛 [SemanticError]，CLI 捕获后 exit 1；
  * 因此只有 accepted program 才需要（也才会）返回完整的 model。
@@ -61,6 +62,7 @@ class SemanticAnalyzer {
         LayoutPass(ctx).run(crate.items)               // 8 结构体布局
         BodyChecker(ctx).check(crate.items)            // 9 函数体 + 局部变量登记
         SlotAllocator(ctx).assign(crate.items)         // 10 局部变量 slot 编号
+        DerivePlanner(ctx).run(crate.items)            // 11 derive 方法计划 + 符号名
 
         // 所有检查通过后，把语义产物整理成只读 model；IR 从这里开始接手。
         return builder.build(crate, ctx.globals, ctx.constEval)

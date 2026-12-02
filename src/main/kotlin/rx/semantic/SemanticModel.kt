@@ -17,14 +17,15 @@ import java.util.LinkedHashMap
  * - 查询方法在表项缺失时直接抛错：accepted program 的 model 必须是完整的，
  *   缺失说明语义阶段漏填，而不是 IR 该猜的东西。
  *
- * Phase 0–6 已建立：
+ * Phase 0–7 已建立：
  * - [structs] / [functions] / [constants] 按声明顺序的摘要；
  * - 类型侧表（`typeRefs`）、名字绑定侧表、局部变量表（id/owner/slot）；
  * - 常量值侧表（`constValues`）与结构体字节布局（`StructInfo.layout`）；
  * - 控制流侧表（`loopInfos` / `breakTargets` / `continueTargets` / `stmtDiverges`）；
  * - place 侧表（root + projection 链）与 use-site 类型调整（coercion /
- *   receiver adjustment）。
- * derive 等侧表会在后续 Phase 填充；在此之前，IR 还不应该消费完整 model 的对应部分。
+ *   receiver adjustment）；
+ * - derive 方法计划（`derivedMethods`），以及 [Mangler] / [RuntimeNames]
+ *   提供的内部符号名、运行时符号名和 main wrapper 约定。
  */
 class SemanticModel internal constructor(
     val globals: Scope,
@@ -427,12 +428,22 @@ class ModelBuilder {
 }
 
 /**
- * IR 符号名生成。
+ * IR 内部符号名生成。
  *
- * Phase 0 先定下最简规则；Phase 7 如果引入更多运行时辅助函数，再集中扩展这里。
+ * 只负责编译器生成的**内部**符号：用户函数、方法、derive 方法。
+ * 外部 C/REIMU 函数名与入口 ABI 在 [RuntimeNames] 里。
+ *
  * `$` 在 LLVM 标识符中可用，且用户源码标识符里不会出现，避免与用户函数重名。
+ * derive 方法带 `__derive` 段，避免与用户显式定义的 `clone` / `eq` 撞名
+ * （`generated clones bypass dot lookup` 依赖这一点）。
  */
 internal object Mangler {
     fun functionName(owner: String?, name: String): String =
         if (owner == null) "rx\$$name" else "rx\$$owner\$$name"
+
+    /** derive 生成的方法名；`EQ` 复用 `PARTIAL_EQ` 的符号。 */
+    fun derivedMethodName(owner: String, trait: Derive): String = when (trait) {
+        Derive.CLONE, Derive.COPY -> "rx\$$owner\$__derive\$clone"
+        Derive.PARTIAL_EQ, Derive.EQ -> "rx\$$owner\$__derive\$partial_eq"
+    }
 }
