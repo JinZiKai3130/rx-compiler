@@ -1097,15 +1097,40 @@ clone 不会撞名，`generated clones bypass dot lookup` 可以正确区分两�
   - `entry.mangledName = rx$main`；
 - `make compiler` 通过。
 
-### Phase 8：语义规则修正
+### Phase 8：语义规则修正（已完成，2026-12-02）
 
-- [ ] 引用相等：比较被指对象，`&T`/`&mut T` 要求 `T: PartialEq`。
-- [ ] 裸 `break` 的载荷是 `()`。
-- [ ] 未知内建/关联项报错。
-- [ ] 函数/关联函数作值报错。
-- [ ] 无类型实参的 `Box::new` / `Vec::new`、无期望类型的空数组：拒绝（UB，测试排除）。
-- [ ] 方法 receiver 按值 self 的 move 语义（可选，测试排除）。
-- [ ] 验收：本地 236/236；评测机 239/239；codegen 60/60 semantic。
+- [x] 引用相等：比较被指对象，`&T`/`&mut T` 要求 `T: PartialEq`。
+- [x] 裸 `break` 的载荷是 `()`（Phase 5 已完成）。
+- [x] 未知内建/关联项报错。
+- [x] 函数/关联函数作值报错。
+- [x] 无类型实参的 `Box::new` / `Vec::new`、无期望类型的空数组：拒绝（UB，测试排除）。
+- [ ] 方法 receiver 按值 self 的 move 语义（可选，测试排除；暂未实现）。
+- [x] 验收：本地 236/236；评测机 239/239；codegen 60/60 semantic。
+
+Phase 8 实际落地内容：
+
+| 文件 | 作用 |
+|---|---|
+| `semantic/Capabilities.kt` | `supportsPartialEq(RefType)` 改为递归检查被指类型；引用相等要求 `T: PartialEq` |
+| `semantic/ExprChecker.kt` | 函数/内建函数作值报错；未知关联项/内建方法报错；`Box`/`Vec` 表达式路径必须带一个类型实参；无期望类型的空数组报错 |
+| `semantic/SemanticModelVerifier.kt` | 无需新增侧表；沿用 Phase 6/7 的完整性与 derive 检查 |
+
+行为变化：
+
+- `let f = foo;`、`let f = S::bar;`、`let f = Vec::<i32>::new;` → 报错；
+- `Box::new(7)`、`Vec::new()` → 报错（缺少元素类型实参）；
+- `let a = [];` → 报错（无法推断元素类型）；
+- `let a: [i32; 0] = [];` → 允许（由期望类型推断）；
+- `Vec::<i32>::missing()`、`S::MISSING`、`i32::x` → 报错；
+- `&Opaque == &Opaque` 且 `Opaque` 未实现 `PartialEq` → 报错；
+- `&i32 == &i32`、`&mut i32 == &mut i32` → 允许，IR 必须解引用后比较被指值。
+
+验证结果：
+
+- 本地 `tests/official/semantic`：accept **69/69**，reject **167/167**；
+- 评测机 239 条语义语料：**239/239**；
+- accepted 语义与 codegen 用例 `--verify-model`：**0 model 失败**；
+- `make compiler` 通过。
 
 ### Phase 9：dump 与 IR 交接
 
@@ -1126,13 +1151,14 @@ clone 不会撞名，`generated clones bypass dot lookup` 可以正确区分两�
 
 > Reference operands compare target values, not addresses.
 
-当前 `Capabilities.supportsPartialEq` 对 `RefType` 直接返回 `true`，注释写“引用比的是地址”。应改为：
+Phase 8 已把 `Capabilities.supportsPartialEq` 改为：
 
 ```kotlin
 is RefType -> supportsPartialEq(type.inner)
 ```
 
-并且 IR 对 `==` / `!=` 的 `RefType` 操作数要解引用后比较被指值，不能比较指针。
+因此 `&T` / `&mut T` 的相等性要求 `T: PartialEq`；IR 对 `==` / `!=` 的
+`RefType` 操作数必须解引用后比较被指值，不能比较指针。
 
 ### 7.2 裸 `break` 的载荷
 
@@ -1140,15 +1166,8 @@ is RefType -> supportsPartialEq(type.inner)
 
 > A bare `break;` supplies `()`.
 
-当前 `checkBreak` 在 `value == null` 时只记 `breakDiverges.add(false)`，没有把 `UnitType` 加入 `breakTypes`，导致 `let x = loop { break; };` 的类型是 `!` 而不是 `()`。修复：
-
-```kotlin
-if (value != null) { ... }
-else {
-    loop.breakTypes.add(UnitType)
-    loop.breakDiverges.add(false)
-}
-```
+Phase 5 已修复：裸 `break;` 会登记 `BreakInfo(node, UnitType, false)`，
+因此 `let x = loop { break; };` 的类型是 `()`，不是 `!`。
 
 ### 7.3 未知内建/关联项
 
@@ -1159,23 +1178,32 @@ else {
 
 ### 7.4 函数/关联函数作值
 
-`checkSingleSegmentValuePath` / `checkMultiSegmentPath` 对函数符号返回 `UnknownType`。Rx 里函数不是一等值，建议明确报错：
+Phase 8 已明确报错（Rx 里函数不是一等值）：
 
-- `let f = foo;` → error；
-- `let f = S::bar;` → error（除非是常量）。
+- `let f = foo;` → `function 'foo' is not a value`；
+- `let f = S::bar;` → `function 'bar' is not a value`；
+- `let f = Vec::<i32>::new;` → `associated function 'new' is not a value`；
+- `S::N` 关联常量仍可作为值ociated item '...'`；
+- `checkMultiSegmentPath` 对不存在的关联值抛
+  `no associated item '...' in '...'`；
+-r（除非是常量）。
 
-### 7.5 无类型实参的容器/空数组
+Phase 8 已拒绝这些 UB 路径：
 
+- `Box::new(7)` / `Vec::new()` → `requires exactly one type argument here`；
+- `[]` 没有期望类型 → `cannot infer the element type of an empty array literal`；
+- 有 `[T; 0]` 期望类型时，`[]` 仍允许
 - `Box::new(7)` / `Vec::new()`：规范为 UB，测试排除；建议拒绝，避免 `BoxType(UnknownType)`。
 - `[]` 没有期望类型：同样建议拒绝 “cannot infer element type”。
 
 ### 7.6 函数体块类型
 
-`BodyChecker.checkFunctionBody` 只计算 `bodyType`，没有写回 `node.body.type`；补上，保持“每个产生值的表达式都有 type”的不变式。
+Phase 5/6 已修复：`BodyChecker.checkBlock` 会写回 `block.type`，
+函数体块也满足“每个产生值的表达式都有 type”的不变式。
 
 ### 7.7 方法 receiver 的按值 self（可选）
 
-`resolveMethod` 会剥掉引用后找到 `fn take(self)`，即使 receiver 是 `&S`。规范测试排除 move out of borrowed content，所以不是必须诊断；但 IR 传参时要按 `T: Copy` 决定复制，非 Copy 的路径测试不会出现。建议在 model 的 `ReceiverAdjustment` 里明确记录，IR 按规则处理。
+`resolveMethod` 会剥掉引用后找到 `fn take(self)`，即使 receiver 是 `&S`。规范测试排除 move out of borrowed content，所以不是必须诊断；Phase 8 暂未增加额外检查。IR 传参时按 `T: Copy` 决定复制还是移动；`ReceiverAdjustment` 已经记录解引用链。
 
 ---
 

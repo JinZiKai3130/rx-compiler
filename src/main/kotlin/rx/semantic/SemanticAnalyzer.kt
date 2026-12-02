@@ -38,7 +38,8 @@ import rx.ast.CrateNode
  * Phase 4 补上了常量声明类型/值导出和结构体字节布局；
  * Phase 5 补上了 LoopInfo、break/continue 目标和 stmtDiverges；
  * Phase 6 补上了 place 侧表、coercion 站点和 method receiver 调整链；
- * Phase 7 补上了 derive 方法计划、内部 mangling 和运行时符号表。
+ * Phase 7 补上了 derive 方法计划、内部 mangling 和运行时符号表；
+ * Phase 8 收紧了引用相等、未知关联项、函数作值和 UB 容器/空数组规则。
  *
  * 约定：fail-fast——第一个语义错误立即抛 [SemanticError]，CLI 捕获后 exit 1；
  * 因此只有 accepted program 才需要（也才会）返回完整的 model。

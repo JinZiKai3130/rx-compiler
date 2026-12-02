@@ -26,6 +26,9 @@ import java.util.LinkedHashMap
  *   receiver adjustment）；
  * - derive 方法计划（`derivedMethods`），以及 [Mangler] / [RuntimeNames]
  *   提供的内部符号名、运行时符号名和 main wrapper 约定。
+ *
+ * Phase 8 没有再增加侧表，只收紧了语义规则：accepted program 中不应残留
+ * `UnknownType`、未解析的调用/关联项，以及缺少类型实参的容器/空数组。
  */
 class SemanticModel internal constructor(
     val globals: Scope,

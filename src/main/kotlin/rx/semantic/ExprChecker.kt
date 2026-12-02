@@ -412,8 +412,9 @@ class ExprChecker(
     }
 
     /**
-     * `==` / `!=` 的能力检查：引用比地址，不需要被指类型实现 PartialEq；
-     * 其余类型按 [supportsPartialEq] 递归（容器看元素，结构体看 derive）。
+     * `==` / `!=` 的能力检查：引用比较被指对象，所以 `&T` / `&mut T`
+     * 都要求 `T: PartialEq`；其余类型按 [supportsPartialEq] 递归
+     * （容器看元素，结构体看 derive）。IR 对引用操作数必须解引用后比较。
      */
     private fun requireEquatable(type: Type, span: Span) {
         if (!supportsPartialEq(type)) {
@@ -865,19 +866,17 @@ class ExprChecker(
                 ctx.resolveType(symbol.node.type)
             }
 
-            is FunctionSymbol -> {
-                // 函数不是一等值；这里记录绑定，类型仍然是 ?，
-                // 由 Phase 8 的“函数作值应报错”收紧。
-                ctx.model.recordPathBinding(node, PathBinding.GlobalFunction(symbol))
-                UnknownType
-            }
+            is FunctionSymbol -> throw SemanticError(
+                node.span,
+                "function '$name' is not a value",
+            )
 
-            is BuiltinFunctionSymbol -> {
-                ctx.model.recordPathBinding(node, PathBinding.BuiltinFunction(symbol))
-                UnknownType
-            }
+            is BuiltinFunctionSymbol -> throw SemanticError(
+                node.span,
+                "builtin function '$name' is not a value",
+            )
 
-            else -> UnknownType
+            else -> throw SemanticError(node.span, "value '$name' is not usable here")
         }
     }
 
@@ -913,12 +912,13 @@ class ExprChecker(
                     when (symbol.kind) {
                         BuiltinTypeKind.BOX,
                         BuiltinTypeKind.VEC -> {
-                            // 表达式位置：Box::new / Vec::new 缺少类型实参是 UB，
-                            // 规范不要求报错；但多于一个一定是错误。
-                            if (first.genericArgs.size > 1) {
+                            // 表达式位置必须显式写出元素类型：
+                            // `Box::new(7)` / `Vec::new()` 无法确定容器元素类型，
+                            // 规范属于 UB；这里直接拒绝。
+                            if (first.genericArgs.size != 1) {
                                 throw SemanticError(
                                     node.span,
-                                    "'${first.name}' takes at most one type argument here",
+                                    "'${first.name}' requires exactly one type argument here",
                                 )
                             }
                         }
@@ -976,31 +976,68 @@ class ExprChecker(
         val owner = resolvePathOwner(node)
         val name = node.segments.last().name
 
-        // owner == null：第一段是内建类型（Box / Vec）。
-        // 这里只给作为“值”出现的路径记账；真正的调用目标在 resolveCallTarget 里。
+        // owner == null：第一段是内建类型（Box / Vec，或 primitive）。
+        // 这个函数只处理“路径作为值”的位置；构造器/方法必须出现在调用位置。
         if (owner == null) {
             val first = node.segments.first()
             val kind = (ctx.globals.lookupType(first.name) as? BuiltinTypeSymbol)?.kind
-            if (kind == BuiltinTypeKind.BOX || kind == BuiltinTypeKind.VEC) {
-                val element = first.genericArgs.firstOrNull()?.let { ctx.resolveType(it) }
-                ctx.model.recordPathBinding(
-                    node,
-                    PathBinding.BuiltinContainer(kind, element, name),
+                ?: throw SemanticError(
+                    node.span,
+                    "type '${first.name}' has no associated items",
+                )
+
+            if (kind != BuiltinTypeKind.BOX && kind != BuiltinTypeKind.VEC) {
+                throw SemanticError(
+                    node.span,
+                    "primitive type '${first.name}' has no associated items",
                 )
             }
-            return UnknownType
+
+            val element = ctx.resolveType(first.genericArgs.single())
+            val selfType = when (kind) {
+                BuiltinTypeKind.BOX -> BoxType(element)
+                BuiltinTypeKind.VEC -> VecType(element)
+            }
+            if (Builtins.builtinMethodSignature(selfType, name) == null) {
+                throw SemanticError(
+                    node.span,
+                    "container type '$selfType' has no associated item '$name'",
+                )
+            }
+            throw SemanticError(
+                node.span,
+                "associated function '$name' is not a value",
+            )
         }
 
-        val member = owner.associatedValues[name]
-        if (member != null) {
-            ctx.model.recordPathBinding(node, PathBinding.AssociatedValue(owner, member))
-        } else if (derivedMethodSignature(owner, name) != null) {
-            ctx.model.recordPathBinding(node, PathBinding.DerivedClone(owner))
-        }
+        return when (val member = owner.associatedValues[name]) {
+            is ConstantSymbol -> {
+                ctx.model.recordPathBinding(node, PathBinding.AssociatedValue(owner, member))
+                ctx.resolveType(member.node.type)
+            }
 
-        return when (member) {
-            is ConstantSymbol -> ctx.resolveType(member.node.type)
-            else -> UnknownType      // 关联函数作值 / 内建构造器：批次 D
+            is FunctionSymbol -> throw SemanticError(
+                node.span,
+                "function '$name' is not a value",
+            )
+
+            null -> {
+                if (derivedMethodSignature(owner, name) != null) {
+                    throw SemanticError(
+                        node.span,
+                        "derived function '$name' is not a value",
+                    )
+                }
+                throw SemanticError(
+                    node.span,
+                    "no associated item '$name' in '${owner.name}'",
+                )
+            }
+
+            else -> throw SemanticError(
+                node.span,
+                "associated item '$name' in '${owner.name}' is not a value",
+            )
         }
     }
 
@@ -1019,10 +1056,6 @@ class ExprChecker(
         }
 
         val resolved = resolveCallTarget(callee)
-        if (resolved == null) {                            // 尚未支持的目标：保持 ?
-            for (arg in node.args) check(arg)
-            return UnknownType
-        }
 
         // 调用目标与路径绑定都记下来：IR 不需要再查作用域/关联项表。
         ctx.model.recordCallTarget(node, resolved.target)
@@ -1039,14 +1072,14 @@ class ExprChecker(
 
     /**
      * 路径 → 调用签名。
-     * 返回 null = 目标暂未支持（内建容器除 new 以外的关联项）；
-     * 非法调用（不可调用 / 无此成员）在这里直接报错。
+     * 非法调用（不可调用 / 无此成员）在这里直接报错；
+     * accepted program 不会出现“没有目标的调用”。
      *
      * 注意 `Type::method(receiver, args)`：这是“把方法当关联函数调用”的形式，
      * self 由调用者显式传第一个实参，不做 autoref/autoderef，所以这里把
      * self 的类型前插到形参表，而不是拒绝。
      */
-    private fun resolveCallTarget(callee: PathExprNode): ResolvedCall? {
+    private fun resolveCallTarget(callee: PathExprNode): ResolvedCall {
         // ---- 单段：普通函数 / 内建函数 ----
         if (callee.segments.size == 1) {
             val segment = callee.segments[0]
@@ -1087,19 +1120,23 @@ class ExprChecker(
                     "primitive type '${first.name}' has no associated items",
                 )
 
-            val element = first.genericArgs.firstOrNull()?.let { ctx.resolveType(it) }
+            val element = ctx.resolveType(first.genericArgs.single())
             val selfType = when (kind) {
-                BuiltinTypeKind.BOX -> BoxType(element ?: UnknownType)
-                BuiltinTypeKind.VEC -> VecType(element ?: UnknownType)
+                BuiltinTypeKind.BOX -> BoxType(element)
+                BuiltinTypeKind.VEC -> VecType(element)
                 else -> throw SemanticError(
                     callee.span,
                     "primitive type '${first.name}' has no associated items",
                 )
             }
 
-            // new / clone / len / push / remove 共用一张内建方法表
+            // new / clone / len / push / remove 共用一张内建方法表；
+            // 找不到就是明确的语义错误，不再静默返回 UnknownType。
             val signature = Builtins.builtinMethodSignature(selfType, name)
-                ?: return null
+                ?: throw SemanticError(
+                    callee.span,
+                    "container type '$selfType' has no associated item '$name'",
+                )
             // 容器的 clone 要求元素 Clone（空容器也一样）
             if (name == "clone") requireCloneable(selfType, callee.span)
 
@@ -1265,10 +1302,10 @@ class ExprChecker(
         val receiverType = node.receiver.type!!
 
         val resolution = resolveMethod(receiverType, node.name.name, node.span)
-            ?: run {
-                for (arg in node.args) check(arg)        // 脚手架：只检查实参
-                return UnknownType
-            }
+            ?: throw SemanticError(
+                node.span,
+                "type '$receiverType' has no method '${node.name.name}'",
+            )
         val signature = resolution.signature
 
         val selfParam = signature.selfParam
@@ -1671,7 +1708,14 @@ class ExprChecker(
             )
         }
 
-        val resultElement = elementType ?: UnknownType
+        // 空数组没有元素可用来推断时，只能依赖期望的 `[T; 0]`。
+        // 两者都没有就是规范里的 UB 路径，直接拒绝，避免把 `[?; 0]` 留给 IR。
+        val resultElement = elementType
+            ?: expectedArray?.element
+            ?: throw SemanticError(
+                node.span,
+                "cannot infer the element type of an empty array literal",
+            )
         // `[&mut a, &b]`：每个元素都向数组的公共元素类型调整。
         for (element in node.elements) {
             recordAdjustment(element, resultElement)

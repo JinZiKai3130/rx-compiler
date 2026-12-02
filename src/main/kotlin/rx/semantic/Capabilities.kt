@@ -11,15 +11,19 @@ import rx.ast.*
  * - `[e; n]`（n > 1）需要 `Copy`
  *
  * 三条都按**静态类型**递归判断，和运行时内容无关：空的 `Vec<Opaque>` 一样不可克隆。
- * 容器看元素，结构体看 `derive`；引用是例外——引用自身可复制、可比较，
- * 不要求被指向的类型有能力（`&Opaque` 可以 clone，`Opaque` 不必可 clone）。
+ * 容器看元素，结构体看 `derive`。
+ *
+ * 引用的规则不同：
+ * - `&T` 可以 clone（复制引用本身），不要求 `T: Clone`；
+ * - `&T == &T` 比较**被指对象**，所以要求 `T: PartialEq`。
  */
 
 /** 能否用 `==` / `!=` 比较。 */
 internal fun supportsPartialEq(type: Type): Boolean = when (type) {
     is IntegerType, BoolType, UnitType -> true
     UnknownType -> true                       // 脚手架通配，不误伤
-    is RefType -> true                        // 引用比的是地址
+    // 引用比较的是**被指对象**，不是地址；因此要求 T: PartialEq。
+    is RefType -> supportsPartialEq(type.inner)
     is ArrayType -> supportsPartialEq(type.element)
     is VecType -> supportsPartialEq(type.element)
     is BoxType -> supportsPartialEq(type.element)
