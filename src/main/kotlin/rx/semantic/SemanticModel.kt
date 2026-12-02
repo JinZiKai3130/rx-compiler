@@ -29,6 +29,8 @@ import java.util.LinkedHashMap
  *
  * Phase 8 没有再增加侧表，只收紧了语义规则：accepted program 中不应残留
  * `UnknownType`、未解析的调用/关联项，以及缺少类型实参的容器/空数组。
+ * Phase 9 同样没有增加侧表，只新增 [SemanticDumper]（`--dump-semantic` /
+ * `--dump-bindings`）作为 IR 交接前的调试输出。
  */
 class SemanticModel internal constructor(
     val globals: Scope,

@@ -10,6 +10,7 @@ import rx.frontend.SyntaxDiagnostic
 import rx.gen.RxLexer
 import rx.gen.RxParser
 import rx.semantic.SemanticAnalyzer
+import rx.semantic.SemanticDumper
 import rx.semantic.SemanticError
 import rx.semantic.SemanticModelVerifier
 import java.io.IOException
@@ -17,13 +18,15 @@ import kotlin.system.exitProcess
 
 private const val USAGE =
     "usage: rxc [--stage lex|parse|semantic] [--entry crate|item|expression|letStatement|typeRef]\n" +
-        "           [--dump-cst] [--dump-ast] [--tokens] [--verify-model] <file.rx>"
+        "           [--dump-cst] [--dump-ast] [--tokens] [--verify-model]\n" +
+        "           [--dump-semantic] [--dump-bindings] <file.rx>"
 
 /**
  * Rx compiler CLI.
  *
  * Exit codes:
- *   0 = accepted (with --dump-ast: the AST was also built successfully)
+ *   0 = accepted (with --dump-ast / --dump-semantic / --dump-bindings:
+ *       the AST / semantic model was also built successfully)
  *   1 = lexing / parsing / semantic errors
  *   2 = usage / I/O error
  *   3 = parsed cleanly, but the AST builder does not support the construct yet,
@@ -36,6 +39,8 @@ fun main(args: Array<String>) {
     var dumpAst = false
     var dumpTokens = false
     var verifyModel = false
+    var dumpSemantic = false
+    var dumpBindings = false
     val files = mutableListOf<String>()
 
     var index = 0
@@ -55,6 +60,8 @@ fun main(args: Array<String>) {
             "--dump-ast" -> dumpAst = true
             "--tokens" -> dumpTokens = true
             "--verify-model" -> verifyModel = true
+            "--dump-semantic" -> dumpSemantic = true
+            "--dump-bindings" -> dumpBindings = true
             "-h", "--help" -> {
                 println(USAGE)
                 return
@@ -67,10 +74,14 @@ fun main(args: Array<String>) {
         index++
     }
 
+    // --dump-semantic / --dump-bindings 需要完整 model：和 --dump-ast 一样
+    // 可以隐式触发对应阶段，不强制写 --stage semantic。
+    val needsModel = stage == "semantic" || dumpSemantic || dumpBindings
+
     if (stage != "lex" && stage != "parse" && stage != "semantic") usageError()
     if (entry !in ENTRY_RULES) usageError()
-    if (stage == "lex" && (dumpAst || dumpCst)) usageError()
-    if (stage == "semantic" && entry != "crate") usageError()
+    if (stage == "lex" && (dumpAst || dumpCst || needsModel)) usageError()
+    if (needsModel && entry != "crate") usageError()
     if (verifyModel && stage != "semantic") usageError()
     if (files.size != 1) usageError()
 
@@ -98,7 +109,7 @@ fun main(args: Array<String>) {
     if (dumpCst) println(result.tree.toStringTree(result.parser))
     if (result.diagnostics.isNotEmpty()) report(file, result.diagnostics)
 
-    if (dumpAst || stage == "semantic") {
+    if (dumpAst || needsModel) {
         val root = try {
             AstBuilder().visit(result.tree)
         } catch (e: RuntimeException) {
@@ -121,7 +132,7 @@ fun main(args: Array<String>) {
             }
         }
 
-        if (stage == "semantic") {
+        if (needsModel) {
             if (root !is CrateNode) {
                 System.err.println("$file: error: [ast] semantic stage expects a crate node")
                 exitProcess(3)
@@ -138,6 +149,13 @@ fun main(args: Array<String>) {
                         }
                         exitProcess(3)
                     }
+                }
+
+                // 开发期交接工具：打印 model 摘要 / 名字绑定；不影响验收行为。
+                if (dumpSemantic || dumpBindings) {
+                    val dumper = SemanticDumper(model)
+                    if (dumpSemantic) print(dumper.dumpModel())
+                    if (dumpBindings) print(dumper.dumpBindings())
                 }
             } catch (e: SemanticError) {
                 System.err.println(e.render(file))

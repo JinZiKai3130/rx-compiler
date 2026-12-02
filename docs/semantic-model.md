@@ -1132,12 +1132,43 @@ Phase 8 实际落地内容：
 - accepted 语义与 codegen 用例 `--verify-model`：**0 model 失败**；
 - `make compiler` 通过。
 
-### Phase 9：dump 与 IR 交接
+### Phase 9：dump 与 IR 交接（已完成，2026-12-02）
 
-- [ ] `--dump-semantic`：打印 structs/layouts/functions/locals/consts/derive 摘要。
-- [ ] 可选 `--dump-bindings`：按函数打印 `Path/Call/Method/Field` 绑定。
-- [ ] 文档更新：在 `docs/semantic_design.md` 末尾加链接。
-- [ ] 之后开始 `--stage ir`。
+- [x] `--dump-semantic`：打印 structs/layouts/functions/locals/consts/derive 摘要。
+- [x] `--dump-bindings`：按函数打印 `Path/Call/Method/Field` 绑定。
+- [x] 文档更新：在 `docs/semantic_design.md` 末尾加链接。
+- [ ] 之后开始 `--stage ir`（下一步）。
+
+Phase 9 实际落地内容：
+
+| 文件 | 作用 |
+|---|---|
+| `semantic/SemanticDumper.kt` | 新增；只读 `SemanticModel`，输出 model 摘要与名字绑定 |
+| `Main.kt` | 新增 `--dump-semantic` / `--dump-bindings`；两者可隐式触发语义分析，要求 `--entry crate`，`--stage lex` 下禁用 |
+| `docs/semantic_design.md` | 末尾增加指向本文档的链接 |
+
+行为说明：
+
+- `--dump-semantic` 输出 4 个稳定分节：
+  - `[structs]`：size / align / 字段下标、类型、offset；
+  - `[functions]`：mangled name、签名、locals 的 id/slot/kind/type/mutable；
+  - `[constants]`：声明类型与求值结果；
+  - `[derives]`：trait → mangled name / 签名（`Copy` 复用 `CLONE`，`Eq` 复用 `PARTIAL_EQ`）；
+- `--dump-bindings` 按函数体前序打印 `path` / `call` / `method` / `field` 四类绑定，
+  方法行带 receiver adjustment steps（如 `steps=[DEREF_REF, DEREF_BOX, BORROW_MUT]`），
+  行尾是 `@行:列`；
+- 两个开关不强制 `--stage semantic`（与 `--dump-ast` 一致，隐式触发分析）；
+  `--verify-model` 仍在 dump 之前执行；
+- 只影响 stdout，退出码契约不变（0 接受 / 1 拒绝 / 2 用法 / 3 model 不完整），
+  评测机命令不受影响。
+
+验证结果：
+
+- 129 个 accept 用例（语义 69 + codegen 60）全部可 dump，`--verify-model` 0 失败；
+- 本地 `tests/official/semantic`：accept **69/69**，reject **167/167**；
+- 评测机 239 条语义语料：**239/239**；
+- 同一输入两次 dump 输出完全一致；
+- `make compiler` 通过。
 
 ---
 

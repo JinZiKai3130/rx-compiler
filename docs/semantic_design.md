@@ -249,3 +249,11 @@ SEMANTIC = ./scripts/rxc --stage semantic {source}
 - `docs/ast-design.md`：AST 结构与决策 A–E（语义标记、"源码类型 vs 内部类型"分离等）。
 - `tests/official/manifest.schema.json`：测试合同字段（`compilation_success` 等）。
 - `scripts/test.py`：官方 runner 的判定逻辑（退出码 0/1、超时、crash 判定）。
+
+---
+
+## 8. 后续设计
+
+- 语义 model 的侧表结构、各 Phase 落地记录与 IR 交接约定：
+  [`semantic-model.md`](semantic-model.md)。
+
