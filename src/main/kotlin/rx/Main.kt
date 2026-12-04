@@ -9,17 +9,21 @@ import rx.frontend.ParserDriver
 import rx.frontend.SyntaxDiagnostic
 import rx.gen.RxLexer
 import rx.gen.RxParser
+import rx.ir.IrPrinter
+import rx.ir.IrUnsupported
+import rx.lower.IrLowering
 import rx.semantic.SemanticAnalyzer
 import rx.semantic.SemanticDumper
 import rx.semantic.SemanticError
 import rx.semantic.SemanticModelVerifier
+import java.io.File
 import java.io.IOException
 import kotlin.system.exitProcess
 
 private const val USAGE =
-    "usage: rxc [--stage lex|parse|semantic] [--entry crate|item|expression|letStatement|typeRef]\n" +
+    "usage: rxc [--stage lex|parse|semantic|ir] [--entry crate|item|expression|letStatement|typeRef]\n" +
         "           [--dump-cst] [--dump-ast] [--tokens] [--verify-model]\n" +
-        "           [--dump-semantic] [--dump-bindings] <file.rx>"
+        "           [--dump-semantic] [--dump-bindings] [-o <output.ll>] <file.rx>"
 
 /**
  * Rx compiler CLI.
@@ -29,8 +33,8 @@ private const val USAGE =
  *       the AST / semantic model was also built successfully)
  *   1 = lexing / parsing / semantic errors
  *   2 = usage / I/O error
- *   3 = parsed cleanly, but the AST builder does not support the construct yet,
- *       or --verify-model found an incomplete semantic model
+ *   3 = parsed cleanly, but the AST builder / IR lowering does not support the
+ *       construct yet, or --verify-model found an incomplete semantic model
  */
 fun main(args: Array<String>) {
     var stage = "parse"
@@ -41,6 +45,7 @@ fun main(args: Array<String>) {
     var verifyModel = false
     var dumpSemantic = false
     var dumpBindings = false
+    var output: String? = null
     val files = mutableListOf<String>()
 
     var index = 0
@@ -62,6 +67,11 @@ fun main(args: Array<String>) {
             "--verify-model" -> verifyModel = true
             "--dump-semantic" -> dumpSemantic = true
             "--dump-bindings" -> dumpBindings = true
+            "-o", "--output" -> {
+                index++
+                if (index >= args.size) usageError()
+                output = args[index]
+            }
             "-h", "--help" -> {
                 println(USAGE)
                 return
@@ -74,15 +84,15 @@ fun main(args: Array<String>) {
         index++
     }
 
-    // --dump-semantic / --dump-bindings 需要完整 model：和 --dump-ast 一样
-    // 可以隐式触发对应阶段，不强制写 --stage semantic。
-    val needsModel = stage == "semantic" || dumpSemantic || dumpBindings
+    // --stage ir 和 --dump-semantic / --dump-bindings 一样，都需要完整 model。
+    val needsModel = stage == "semantic" || stage == "ir" || dumpSemantic || dumpBindings
 
-    if (stage != "lex" && stage != "parse" && stage != "semantic") usageError()
+    if (stage != "lex" && stage != "parse" && stage != "semantic" && stage != "ir") usageError()
     if (entry !in ENTRY_RULES) usageError()
     if (stage == "lex" && (dumpAst || dumpCst || needsModel)) usageError()
     if (needsModel && entry != "crate") usageError()
-    if (verifyModel && stage != "semantic") usageError()
+    if (verifyModel && stage != "semantic" && stage != "ir") usageError()
+    if (stage == "ir" && output == null) usageError()
     if (files.size != 1) usageError()
 
     val file = files[0]
@@ -134,7 +144,7 @@ fun main(args: Array<String>) {
 
         if (needsModel) {
             if (root !is CrateNode) {
-                System.err.println("$file: error: [ast] semantic stage expects a crate node")
+                System.err.println("$file: error: [ast] semantic/ir stage expects a crate node")
                 exitProcess(3)
             }
             try {
@@ -157,6 +167,19 @@ fun main(args: Array<String>) {
                     if (dumpSemantic) print(dumper.dumpModel())
                     if (dumpBindings) print(dumper.dumpBindings())
                 }
+
+                if (stage == "ir") {
+                    val text = IrPrinter().print(IrLowering(model).lower())
+                    try {
+                        File(output!!).writeText(text)
+                    } catch (e: IOException) {
+                        System.err.println("error: cannot write '$output': ${e.message}")
+                        exitProcess(2)
+                    }
+                }
+            } catch (e: IrUnsupported) {
+                System.err.println("$file: error: [ir] ${e.message}")
+                exitProcess(3)
             } catch (e: SemanticError) {
                 System.err.println(e.render(file))
                 exitProcess(1)

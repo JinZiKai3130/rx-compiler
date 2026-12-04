@@ -1,0 +1,773 @@
+# Rx 编译器 IR 生成设计（`--stage ir`）
+
+> 状态：设计完成；Phase 0 核心已实现并通过 LLVM 22 `llvm-as` 验证（2026-12-04），
+> 本地 runner 与共享布局 API 待补。
+>
+> 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
+> 所有 accepted 的 semantic/codegen 程序都能通过 `--verify-model`。
+> 本文只讨论 **IR 阶段（输出 LLVM `.ll`）**，不讨论 `codegen` 汇编和寄存器分配。
+
+---
+
+## 0. 目标与结论
+
+### 0.1 最终产物是 `.ll`
+
+IR 阶段的契约是：编译器把 **textual LLVM IR** 写到 `{output}`（通常是 `program.ll`）。
+之后由测试运行器调用 clang 把它编译成 RV32IM 汇编，再交给 REIMU 执行：
+
+```text
+rx 源码
+  │ lex / parse / build AST
+  ▼
+AST
+  │ semantic
+  ▼
+带类型的 AST + SemanticModel
+  │ --stage ir（本文）
+  ▼
+program.ll
+  │ clang-22 -S -x ir --target=riscv32-unknown-none-elf -march=rv32im -mabi=ilp32 -O0
+  ▼
+program.s
+  │ REIMU
+  ▼
+stdout / 周期数
+```
+
+所以：
+
+- **`.ll` 是 IR 阶段交给外部的最终文件**；
+- `.s` 是运行器或后续 `codegen` 阶段的事；
+- 我们不做 LLVM C++ API，也不边 lowering 边拼字符串；先建 IR 树，再统一打印。
+
+### 0.2 验收语料
+
+官方没有单独的 `tests/official/ir/` 目录。`scripts/test.py` 会把每个 `codegen` 条目
+额外生成一条 `ir` 用例。因此：
+
+- IR 的验收语料 = `codegen` 里的 accepted 程序（当前约 60 条）；
+- 本地/官方入口是 `make test STAGE=ir`；
+- IR 用例的判定：`.ll` 必须能被 clang 成功编译，且程序输出与 `.out` 完全一致。
+
+### 0.3 非目标
+
+本阶段不做：
+
+- 直接输出 RV32 汇编（`--stage codegen`）；
+- 优化（`-O0` 即可，优化套件以后再说）；
+- SSA 构造算法与 `phi`（变量统一 alloca + load/store，简单且正确）；
+- 调试信息、异常、原子、向量、varargs 用户函数等高级 LLVM 特性。
+
+---
+
+## 1. 总体架构
+
+### 1.1 分层
+
+```text
+source.rx
+  │
+  ▼
+AST（rx.ast）
+  │
+  ▼
+SemanticModel（rx.semantic 侧表：类型、绑定、place、布局、coercion、循环信息）
+  │
+  ▼
+rx.lower（Lowering：只翻译，不再做名字解析/类型检查）
+  │
+  ▼
+rx.ir（IrModule 树）
+  │
+  ▼
+IrPrinter
+  │
+  ▼
+program.ll
+```
+
+同一棵 IR 树将来可以有两个消费者：
+
+```text
+                 ┌──► IrPrinter ──► .ll ──► clang ──► .s（现在）
+AST ──► IR 树 ───┤
+                 └──► 自己的 RV32 后端 ──► .s（以后，可选）
+```
+
+这是“建树、打印、消费分开”的最大好处：现在用来让 clang 验证前端，将来也能直接喂给后端。
+
+### 1.2 模块划分
+
+| 层 | 位置 | 职责 |
+| --- | --- | --- |
+| IR 数据结构 | `rx/ir/` | Module / Function / Block / Instruction / Operand / Terminator |
+| 类型与布局 | `rx/ir/` + `rx.semantic` | `Type → LLVM 类型`、size/align、struct/Vec 类型定义 |
+| 打印 | `rx/ir/IrPrinter.kt` | 把 IR 树确定性打印成 `.ll` |
+| IR Builder | `rx/ir/IrBuilder.kt` | 当前块、临时值编号、`alloca/load/store/gep/call/br/ret` 快捷方法 |
+| Lowering | `rx/lower/` | 模块、函数、语句、表达式、place、控制流、内建、derive |
+| ABI / 运行时 | `rx/lower/` | printf/scanf/malloc、main wrapper、聚合传参/返回 |
+| 验收 | `scripts/`、`config.mk` | `--stage ir`、本地 runner、官方 `make test STAGE=ir` |
+
+### 1.3 语义阶段的交接契约
+
+IR 只读 `SemanticModel` 的侧表，**不重新做名字解析、方法查找或类型推导**。主要 API：
+
+| 需求 | 查询 |
+| --- | --- |
+| 表达式类型 | `model.typeOf(expr)` |
+| 类型引用解析结果 | `model.typeRef(ref)` |
+| 路径绑定 | `model.bindingOf(path)` |
+| 调用目标 | `model.callTargetOf(call)` |
+| 方法目标与 receiver 调整 | `model.methodTargetOf(call)` |
+| 字段下标/类型 | `model.fieldOf(field)` |
+| 结构体字面量目标 | `model.structOf(lit)` |
+| `let` 的局部符号 | `model.localOf(let)` |
+| 常量值 | `model.constValue(symbol)` |
+| 结构体布局 | `model.layoutOf(symbol)` |
+| 循环信息 | `model.loopOf(node)` |
+| break/continue 目标 | `model.breakTargetOf` / `continueTargetOf` |
+| place 链 | `model.placeOf(expr)` |
+| 使用点类型调整 | `model.adjustmentOf(expr)` |
+| derive 计划 | `model.derivedOf(owner, trait)` |
+| 函数摘要 | `model.functionOf(node)` |
+
+约定：
+
+- accepted program 的 model 必须完整；侧表缺失是语义阶段的 bug，IR 不猜，直接报错（退出 3）。
+- `ExprNode.type` 不得是 `UnknownType`。
+- 若 IR 发现两个类型不一致但 `adjustmentOf` 为空，先报错，不要偷偷插入转换。
+- 唯一需要语义阶段补的口子：把 `LayoutPass` 的 `sizeAlign` 提升为共享 API
+  （例如 `SemanticModel.sizeOf/alignOf`），IR 不复制一份布局规则。
+
+---
+
+## 2. 核心 lowering 契约
+
+### 2.1 四个入口
+
+整个 lowering 对外只暴露四个函数（与 `docs/llvm-ir-guide.md` 第 6 章一致）：
+
+```kotlin
+fun lowerScalar(e: ExprNode): IrValue      // 标量表达式 -> SSA 值（i1/i32/ptr）
+fun lowerInto(e: ExprNode, dst: Addr)      // 聚合表达式 -> 直接写进目标地址
+fun lowerPlace(e: ExprNode): Addr          // place 表达式 -> 地址（&x、x.f、a[i]、*p）
+fun lowerDiscard(e: ExprNode)              // 只要副作用（表达式语句）
+```
+
+`Addr` 表示“一个指向 Rx 类型的 LLVM 指针”：
+
+```kotlin
+data class Addr(val ptr: IrValue, val type: Type)
+```
+
+### 2.2 值的三种形态
+
+```text
+Scalar —— 一个 SSA 值：%t3，类型 i32/i1/ptr
+Addr   —— 一个地址：%p，指向某个聚合或标量槽位
+Unit   —— ()，没有值
+```
+
+分工：
+
+- 标量表达式走 `lowerScalar`；
+- 聚合表达式走 `lowerInto`；
+- 需要地址但手上是聚合右值时，用 `materialize(e)` 落一个临时槽；
+- `()` 不产生值；
+- `NeverType` / `expr.diverges == true`：发射完终结指令后返回占位 `undef`，不再继续发射。
+
+### 2.3 临时槽与 alloca 的位置
+
+- 局部变量、参数、聚合字面量的临时存储都使用 `alloca`；
+- **所有 `alloca` 统一放在函数 `entry` 块的最前面**，不要在循环体里 alloca；
+- 否则每次循环迭代都会向栈要一块新空间，1 MiB 的栈很快会用完；
+- 先不做 `phi`：`if`/`loop` 的结果用“结果槽 + store/load”实现，clang `-O0` 完全够用。
+
+### 2.4 发散与终结块
+
+- 每个基本块必须以 `br` / `ret` / `unreachable` 结束；
+- `return`、`break`、`continue`、发散表达式之后，当前块已经终结；
+- 后续 lowering 不得再向已终结的块追加指令；
+- 用 `model.diverges(stmt)` / `expr.diverges` 判断并跳过不可达语句；
+- 函数体结束时若当前块还没有终结指令：返回 `()` 就 `ret void`，否则补 `unreachable`。
+
+---
+
+## 3. 类型、布局与 ABI
+
+### 3.1 类型映射
+
+| Rx 类型 | LLVM 类型 | 说明 |
+| --- | --- | --- |
+| `i32` / `u32` / `isize` / `usize` | `i32` | 符号性不体现在类型上，体现在指令选择 |
+| `bool` | `i1` | 内存 1 字节、align 1，与 `LayoutPass` 一致 |
+| `()` | 无（`void`） | 不产生值；函数返回时省略 |
+| `!` | 无 | 发散，不产生值；块以 `unreachable` 结束 |
+| `&T` / `&mut T` | `ptr` | 可变性只存在于编译期 |
+| `Box<T>` | `ptr` | 指向堆上的 `T` |
+| `[T; N]` | `[N x T]` | 例如 `[3 x i32]` |
+| `struct S` | `%rx$S` | 字段按声明顺序 |
+| `Vec<T>` | `%rx$Vec$<T>` | 内联 `{ ptr, i32, i32 }` |
+
+命名约定（沿用 `Mangler` 的 `rx$` 前缀，用户源码标识符不能含 `$`，不会撞名）：
+
+- 顶层函数：`@rx$f`；
+- 方法：`@rx$S$m`；
+- derive 方法：`@rx$S$__derive$clone` / `@rx$S$__derive$partial_eq`；
+- struct 类型：`%rx$S`；
+- Vec 类型：`%rx$Vec$<element>`，例如 `%rx$Vec$i32`；
+- 局部临时值：`%t0`、`%t1`…（每个函数独立计数）；
+- 局部槽：`%<name>.addr` 或 `%slot<id>.<name>`（shadowing 用 `LocalSymbol.id` 区分）；
+- 基本块：`entry`、`bb1`、`if.then0`、`if.else0`、`if.end0`、`while.cond0` 等。
+
+### 3.2 布局
+
+| 类型 | size | align |
+| --- | ---: | ---: |
+| 四个整数 | 4 | 4 |
+| `bool` | 1 | 1 |
+| `&T` / `&mut T` / `Box<T>` | 4 | 4 |
+| `Vec<T>` | 12 | 4 |
+| `[T; N]` | `size(T) * N` | `align(T)` |
+| `()` / `!` | 0 | 1 |
+| `struct S` | 由字段布局计算 | 字段最大 align |
+
+实现原则：
+
+- struct 布局直接读 `model.layoutOf(symbol)`，IR **不重写**字段偏移规则；
+- 字段访问用 GEP 索引（`getelementptr inbounds %rx$S, ptr %p, i32 0, i32 <index>`），
+  不手写字节偏移；
+- `sizeOf/alignOf` 只在 `malloc`、`memcpy/memmove`、`Vec` 扩容、`Box` 分配时使用；
+- LLVM 的结构体布局规则与语义阶段一致（声明顺序、自然对齐、尾部补齐），
+  但最终仍要用 `llvm-as`/clang 验证一次。
+
+### 3.3 `Vec<T>` 的表示
+
+```llvm
+%rx$Vec$i32 = type { ptr, i32, i32 }   ; data, len, cap
+```
+
+- 字段顺序冻结为 **data, len, cap**（与讲义一致；Rust 内部是 ptr/cap/len，
+  但我们只要求自己前后一致）；
+- `Vec` 值本身是 12 字节的内联聚合，元素数组在堆上；
+- 空 Vec：`data = null, len = 0, cap = 0`；
+- `push` 扩容：`cap == 0 → 4`，否则翻倍；
+- `remove` 用 `llvm.memmove`（源和目标区间重叠）；
+- 按规范允许泄漏，Phase 5 先不调用 `free`；如果后续测试要求释放，再补 drop 逻辑。
+
+### 3.4 调用约定
+
+| 参数类型 | 传什么 | 谁负责复制 |
+| --- | --- | --- |
+| `i32` / `bool` / `&T` / `Box<T>` | SSA 值 | 不需要 |
+| `struct` / `[T; N]` / `Vec<T>` | `ptr`，指向一份被调方可以随便用的副本 | 调用方在求值点复制 |
+
+聚合返回用隐藏返回槽（sret）：
+
+```llvm
+; fn make() -> Point
+define void @rx$make(ptr %ret) {
+entry:
+  ; 往 %ret 里构造 Point
+  ret void
+}
+```
+
+- 有多个 `return` 时，每个 `return e` 都 `lowerInto(e, retSlot)` 然后 `ret void`；
+- 函数尾表达式同理；
+- `()` 返回值不需要返回槽，直接 `ret void`。
+
+### 3.5 `self` 与参数槽
+
+- `self` 永远是第 0 个参数；
+- `&self` / `&mut self`：LLVM 参数是 `ptr`（引用值）；为该局部 alloca 一个 `ptr` 槽并 store；
+- 按值 `self`：LLVM 参数也是 `ptr`，但指向一份副本；**直接把参数指针当作该 local 的存储**，
+  不要再包一层 alloca；
+- 普通标量参数：alloca + store；
+- 普通聚合参数：与按值 `self` 相同，参数指针直接作为存储；
+- `FunctionInfo.locals` 的顺序就是 slot 顺序（self → 参数 → let）；
+- `LocalSymbol.type` 决定该槽是标量还是聚合。
+
+### 3.6 运行时符号
+
+统一从 `RuntimeNames` 取，不要手写字符串：
+
+| 源码 | 运行时 |
+| --- | --- |
+| `print_i32(x)` | `printf("%d", x)` |
+| `println_i32(x)` | `printf("%d\n", x)` |
+| `get_i32()` | `scanf("%d", &tmp)` |
+| `Box::new` / `Vec` 缓冲区 | `malloc(size)` |
+| 大块复制 | `llvm.memcpy` / `llvm.memmove` |
+
+需要的声明：
+
+```llvm
+declare i32 @printf(ptr, ...)
+declare i32 @scanf(ptr, ...)
+declare ptr @malloc(i32)
+declare void @free(ptr)
+declare void @llvm.memcpy.p0.p0.i32(ptr, ptr, i32, i1)
+declare void @llvm.memmove.p0.p0.i32(ptr, ptr, i32, i1)
+```
+
+格式串是私有全局常量：
+
+```llvm
+@rx$fmt$int   = private unnamed_addr constant [3 x i8] c"%d\00"
+@rx$fmt$intln = private unnamed_addr constant [4 x i8] c"%d\0A\00"
+@rx$fmt$scan  = private unnamed_addr constant [3 x i8] c"%d\00"
+```
+
+> 讲义里的 `print_i32` / `println_i32` 只是概念示意；本仓库以 `RuntimeNames`
+> 为准，实际调用 REIMU libc 的 `printf` / `scanf`。
+
+### 3.7 入口
+
+源码 `main` 改名 `@rx$main`；另外生成 C ABI 的包装器：
+
+```llvm
+define i32 @main() {
+entry:
+  call void @rx$main()
+  ret i32 0
+}
+```
+
+不能省：REIMU 从全局符号 `main` 开始执行，并期望返回值在 `a0`。
+
+### 3.8 运算与求值顺序
+
+- 整数除法/取模：有符号 `sdiv/srem`，无符号 `udiv/urem`；
+- 右移：有符号 `ashr`，无符号 `lshr`；
+- 移位量先 `and 31`（RV32 字长 32）；
+- 不加 `nsw/nuw`，让整数按位回绕；
+- 除零、溢出按规范属于 UB，不生成检查；
+- 二元、调用参数、结构体字段、数组元素、`let` 初始化：从左到右；
+- 方法调用：先接收者，再实参；
+- 普通赋值：先算右边，再算左边 place（官方用例
+  `acc-ordinary-assignment-is-right-first...` 明确要求）；
+- `&&` / `||` 必须用基本块实现，不能用 `and/or` 指令（要保留短路副作用）。
+
+### 3.9 Rx 小词典（写给实现时的自己）
+
+| Rx 写法 | 可以先这样理解 | IR 表示 |
+| --- | --- | --- |
+| `&T` / `&mut T` | 非空指针；可变性由编译器检查 | `ptr` |
+| `Box<T>` | 类似 `std::unique_ptr<T>`，拥有堆对象 | `ptr` |
+| `Vec<T>` | 类似 `std::vector<T>`，data/len/cap | 内联 12 字节 struct |
+| `derive(Clone)` | 自动生成深拷贝方法 | 生成 `clone` 函数 |
+| `derive(PartialEq)` | 自动生成逐字段相等 | 生成 `partial_eq` 函数 |
+| `derive(Copy)` | 复制就是按位拷贝 | clone 可直接 memcpy |
+| `self` | 类似 `this`，但显式作为第一个参数 | 第 0 个 `ptr` 参数 |
+| `loop { break v; }` | 无限循环，break 可带值 | 基本块 + 结果槽 |
+| `if c { 1 } else { 2 }` | if 是表达式，有值 | 分支 + 结果槽 |
+| `()` | 没有数据 | 不产生值 |
+| `!` | 永不正常返回 | `unreachable` |
+
+---
+
+## 4. IR 数据结构与打印
+
+### 4.1 数据模型
+
+建议的小文件结构：
+
+```text
+rx/ir/
+  IrModule.kt      Module：target 行、类型定义、全局、声明、定义
+  IrFunction.kt    函数：名字、返回类型、参数、基本块、entry allocas
+  IrBlock.kt       基本块：label + 指令列表 + terminator
+  IrInstr.kt       指令：op / result / type / operands / attrs
+  IrOperand.kt     temp / global / int / bool / null / undef
+  IrBuilder.kt     当前块、临时值编号、alloca/load/store/gep/call/br/ret
+  IrPrinter.kt     类型、操作数、指令、函数、模块的确定性打印
+```
+
+指令建议用“一个通用指令 + 终结指令”：
+
+```kotlin
+data class IrInstr(
+    val op: String,              // "add" / "load" / "getelementptr" / "call" ...
+    val type: Type?,             // i32 / %rx$S / null（store、call void）
+    val result: IrValue?,        // %t3 或 null
+    val operands: List<IrValue>, // 已结构化的操作数
+    val attrs: List<String> = emptyList(), // "inbounds"、align 等
+)
+
+sealed interface IrTerminator {
+    data class Br(val target: String) : IrTerminator
+    data class CondBr(val cond: IrValue, val ifTrue: String, val ifFalse: String) : IrTerminator
+    data class Ret(val type: Type?, val value: IrValue?) : IrTerminator
+    data object Unreachable : IrTerminator
+}
+```
+
+`IrBuilder` 提供带类型的快捷方法，避免手写字符串：
+
+- `newTemp(type)`、`newBlock(hint)`；
+- `alloca(type)`（记到 entry allocas）、`load`、`store`、`gep`；
+- `add/sub/mul/sdiv/udiv/...`、`icmp`、`zext`、`select`；
+- `call(callee, args, retType)`、`br`、`condBr`、`ret`、`unreachable`；
+- 对已终结的块追加指令要报错，帮助尽早发现 lowering bug。
+
+### 4.2 打印顺序
+
+`IrPrinter` 采用“两遍”：
+
+1. 收集并去重所有需要的类型定义（struct、Vec），按依赖顺序打印；
+2. 打印 target 行、类型定义、全局格式串、外部声明、所有函数声明，再打印函数定义。
+
+只 `declare` 外部函数（printf/scanf/malloc 等）。自己有定义的函数**不要**再 `declare`：
+LLVM 22 的 `llvm-as` 会报 `invalid redefinition of function`（同一符号不能既声明又定义）。
+
+### 4.3 一个最小例子
+
+```llvm
+target datalayout = "e-m:e-p:32:32-i64:64-n32-S128"
+target triple = "riscv32-unknown-none-elf"
+
+@rx$fmt$int = private unnamed_addr constant [3 x i8] c"%d\00"
+declare i32 @printf(ptr, ...)
+
+define void @rx$main() {
+entry:
+  %t0 = add i32 1, 2
+  %t1 = call i32 (ptr, ...) @printf(ptr @rx$fmt$int, i32 %t0)
+  ret void
+}
+
+define i32 @main() {
+entry:
+  call void @rx$main()
+  ret i32 0
+}
+```
+
+> `target datalayout/triple` 不要凭记忆写。Phase 0 用 clang 生成一份空 C 文件的 IR，
+> 抄前两行并冻结成常量；上面的值来自讲义，最终以 clang-22 实测为准。
+
+---
+
+## 5. 文件划分与 300 行约束
+
+每节课/每次提交的代码控制在 300 行以内；文件按职责拆分，超了就继续拆：
+
+```text
+src/main/kotlin/rx/
+  ir/
+    IrModule.kt
+    IrFunction.kt
+    IrBlock.kt
+    IrInstr.kt
+    IrOperand.kt
+    IrBuilder.kt
+    IrPrinter.kt
+  lower/
+    Lowering.kt        入口：CrateNode + SemanticModel -> IrModule
+    LowerItem.kt       函数、struct、常量、main wrapper
+    LowerFunction.kt   entry、局部槽、参数、函数体
+    LowerStmt.kt       let / 表达式语句 / 块
+    LowerExpr.kt       标量表达式分派（超了就拆 Scalar/Agg）
+    LowerPlace.kt      place / addrOf / materialize
+    LowerControl.kt    if / while / loop / break / continue
+    LowerCall.kt       用户函数、方法、内建、derive、UFCS
+    LowerAgg.kt        struct / 数组 / Vec / Box 的 lowerInto 与复制
+    LowerRuntime.kt    printf/scanf/malloc/memcpy 声明与格式串
+    LowerDerive.kt     clone / partial_eq 生成
+```
+
+原则：
+
+- 每个文件先写“单一职责”的骨架，再填实现；
+- `make compiler` 必须始终是绿的；
+- 不支持的节点抛 `IrUnsupported`（CLI 转成退出码 3），不要静默生成错误 IR；
+- 每次只推进一个 Phase，不跨阶段大重构。
+
+---
+
+## 6. Phase 划分
+
+### Phase 0：地基与验收闭环（先不写表达式）
+
+**目标：** 能生成结构正确的空程序 `.ll`。
+
+工作：
+
+- 建 `rx/ir/` 数据结构和 `IrPrinter`；
+- 建 `IrBuilder`（当前块、编号、常用指令快捷方法）；
+- 建 `TypeMapper`：`Type → LLVM 类型文本`；
+- 把 `LayoutPass.sizeAlign` 提升为共享 API（`SemanticModel.sizeOf/alignOf`）；
+- `Main.kt` 增加 `--stage ir` 和 `-o/--output`；
+- `Lowering` 只处理空 `fn main() {}`、函数声明/定义、main wrapper；
+- 增加 `scripts/check_ir.py`（编译检查用，不依赖 REIMU）。
+
+验收：
+
+```sh
+./scripts/rxc --stage ir -o /tmp/empty.ll empty.rx
+llvm-as /tmp/empty.ll -o /dev/null
+clang-22 -S -x ir --target=riscv32-unknown-none-elf \
+  -march=rv32im -mabi=ilp32 -O0 /tmp/empty.ll -o /tmp/empty.s
+```
+
+**当前进度（2026-12-04）：** 已完成 `rx/ir/Ir.kt`（值/指令/块/函数/模块、Builder、Printer、
+类型映射）、`rx/lower/IrLowering.kt`（空函数体 + main wrapper）、CLI `--stage ir -o`。
+`fn main() {}` 能生成 `.ll`，并已通过 LLVM 22 `llvm-as`（22.1.8）验证；
+非空函数体会以退出码 3 报“尚未实现”。`llvm-as` 安装在 `~/.local/bin/llvm-as`。
+`scripts/check_ir.py` 和 `SemanticModel.sizeOf/alignOf` 尚未落地；`clang-22` 与 REIMU 尚未安装，
+端到端运行待补。
+
+### Phase 1：标量表达式、局部变量、函数调用（M1）
+
+**目标：** `print_i32(1 + 2)` 输出 `3`。
+
+工作：
+
+- 整数字面量、bool 字面量、`()`；
+- 路径：局部变量（load）、常量（`model.constValue`）；
+- 一元 `-x` / `!x`；
+- 二元算术、位运算、移位、比较；
+- `as`：同宽整数无操作，`bool as i32` 用 `zext`；
+- `let` / 赋值 / 表达式语句 / 块尾表达式；
+- 顶层函数定义与调用、递归、`return`；
+- 内建 I/O：`print_i32` / `println_i32` / `get_i32`；
+- main wrapper；
+- 标量参数：alloca + store。
+
+验收用例：`builtin-io`、`integer-arithmetic`、`casts-and-literals`、
+`source-main-calls`、`names-and-shadowing`（标量部分）。
+
+注意：
+
+- 不做 `&&` / `||`（Phase 2）；
+- 不做聚合、引用、Box/Vec；
+- 除法按 `IntegerType.signed` 选 `sdiv/udiv`；
+- 移位先 `and 31`；
+- 常量统一按 32 位有符号十进制打印，避免 `u32` 边界问题。
+
+### Phase 2：控制流（M2）
+
+**目标：** if/while/loop/break/continue 和短路布尔。
+
+工作：
+
+- `if`（带 else / else-if）作为表达式：结果槽 + 分支 + 合并；
+- `while`：`cond / body / end` 三块；
+- `loop` + 带值 `break`：结果槽 + `LoopInfo`；
+- `continue` / `break` 根据 `model.breakTargetOf` / `continueTargetOf` 跳转；
+- `&&` / `||` 用基本块实现，不用 `and/or` 指令；
+- 发散处理：已终结的块不再追加指令；
+- 两分支类型不同时，按 `model.adjustmentOf` 的调整再写入结果槽。
+
+验收用例：`boolean-and-short-circuit`、`loops-and-jumps`、`blocks-if-and-never`、
+`loop-state-merges`、`runtime-value-merges`、`compound-assignment`。
+
+注意：不用 `phi`；`if`/`loop` 的结果统一用 alloca 结果槽。
+
+### Phase 3：地址、引用、结构体、字段、方法
+
+**目标：** `struct + impl + &self` 能跑。
+
+工作：
+
+- `lowerPlace`：按 `PlaceInfo.root + projections` 生成地址；
+  - `Local` → alloca 地址；
+  - `Temporary` → materialize 到临时槽；
+  - `Field` → `gep %rx$S, ptr, 0, index`；
+  - `DerefRef` / `DerefBox` → `load ptr`；
+- `&x` / `&mut x`：返回 place 地址；
+- `*p`：作为 place 时返回 `p` 里的地址；作为右值时再 `load`；
+- `addrOf(e)`：自动穿过 `&T` / `&mut T` / `Box<T>`；
+- struct 类型定义、struct 字面量、字段访问；
+- 方法定义与调用：`self` 是第 0 个参数；
+- 基本的 receiver 调整：`BORROW_SHARED`、`BORROW_MUT`、`DEREF_REF`；
+- 常量、`Self::N`、关联常量。
+
+验收用例：`structs-and-fields`、`methods-and-self`、`references-and-mutability`（基础部分）、
+`constants-and-paths`。
+
+注意：
+
+- 字段访问用 GEP 索引，不手写字节偏移；
+- 参数槽区分标量/聚合：
+  - 标量参数：alloca + store；
+  - 聚合参数：LLVM 参数本身就是指向副本的 `ptr`，直接当存储；
+  - `&self` 是标量 `ptr`；按值 `self` 是聚合；
+- `lowerPlace(self)` 对 `&self` 返回“引用变量槽的地址”，`addrOf(self)` 再 load 出对象地址。
+
+### Phase 4：聚合 ABI、数组、引用调整
+
+**目标：** 函数能按值收发 struct / 数组，数组能索引和复制。
+
+工作：
+
+- 聚合参数：调用方复制，传 `ptr`；
+- 聚合返回：隐藏 `sret` 参数，函数返回 `void`；
+- 按值 `self`：复制一份再传；
+- 数组：`[T; N]` 类型、数组字面量、`[x; N]`、下标读写、`.len()`；
+- 聚合赋值/let：`lowerInto` 直接构造到目标；
+- `memcpy` 用于大块复制；小数组/结构体也可以逐字段复制；
+- 引用调整：`MUT_REF_TO_SHARED`、`DEREF_REF`、`DEREF_BOX`（Box 部分可延后）；
+- 引用比较/算术：按语义规则先解引用再比较/运算；
+- 临时值物化：`f().x`、`make_array()[i]`、`Vec::new().push(..)` 只求值一次。
+
+验收用例：`arrays`、`aggregate-arguments-and-reference-fields`、`reference-coercions`、
+`reference-lub`、`scalar-reference-operators`、`comprehensive-large-frame`、
+`evaluation-order-and-temporaries`。
+
+注意：
+
+- 普通赋值是“先右后左”；其他表达式从左到右；
+- 聚合参数要提前复制，不能直接把调用方变量的地址传进去；
+- 数组下标 GEP：`getelementptr inbounds [N x T], ptr %arr, i32 0, i32 %i`；
+- `mutable` 只影响语义检查，IR 里 `&T` 和 `&mut T` 都是 `ptr`。
+
+### Phase 5：Box、Vec、derive（M4）
+
+**目标：** 容器和自动生成的 clone/eq 能跑。
+
+工作：
+
+- `Box::<T>::new(v)`：`malloc(size(T))` + `store`；返回值是 `ptr`；
+- `*b`：`load ptr` 再按需 `load`；
+- `Box::clone`：分配新块 + 递归 clone 元素；
+- `Vec::<T>::new()`：写 `{null, 0, 0}`；
+- `Vec::push`：容量满时按 `0 → 4`、否则翻倍计算新容量，
+  `malloc` 新缓冲区 + `memcpy` 旧数据 + 更新 header；
+- `Vec::len` / `is_empty` / `remove` / `clone` / 下标；
+- `Vec` 按元素类型单态化：`rx$Vec$i32$push`、`rx$Vec$Point$push`；
+- `derive(Clone)`：生成 `rx$S$__derive$clone(ptr dst, ptr src)`；
+- `derive(PartialEq/Eq)`：生成 `rx$S$__derive$partial_eq(ptr a, ptr b) -> i1`；
+- 递归规则：
+  - 标量：直接 load/store 或 `icmp`；
+  - struct：逐字段；
+  - 数组：循环或展开；
+  - Box：clone 分配新块，eq 比较内容；
+  - Vec：clone 分配 `len*size` 再逐元素，eq 先比 len 再逐元素；
+  - 引用：clone 复制指针，eq 比较被指向的值；
+- `Copy` 的 clone 是位拷贝；`Clone` 才是深拷贝。
+
+验收用例：`box-and-moves`、`vec-operations`、`vec-index-mutability`、`nested-containers`、
+`copy-clone-and-equality`、`trait-dispatch-and-reference-equality`、`recursive-traits`、
+`comprehensive-owned-tree`。
+
+### Phase 6：全量语料与边界（M5）
+
+**目标：** `make test STAGE=ir` 全绿，评测机 IR suite 通过。
+
+工作：
+
+- 跑完 codegen 的 accepted 程序对应的 IR 用例；
+- 修边界：零长数组、空 Vec、递归类型、按值 self、参考相等、LUB 调整、求值顺序；
+- 用 `llvm-as` / clang 做最终语法与验证；
+- `make dist` 刷新 `dist/`，确认评测机命令正常；
+- 提交评测机 IR suite。
+
+可选后续：`--stage codegen`。如果课程还要求直接输出 `.s`，可以：
+
+1. 先让 `--stage codegen` 生成 `.ll`，再调用 clang 转 `.s`（如果评测环境允许）；
+2. 或者写自己的 RV32 后端，消费同一棵 IR 树。
+
+这属于 IR 之后的工作，不影响现在的设计。
+
+### 里程碑对照
+
+| 里程碑 | 阶段 | 代表性能力 |
+| --- | --- | --- |
+| M1 | Phase 1 | `print_i32(1 + 2)` 输出 `3` |
+| M2 | Phase 2 | 循环求和、无容器快排 |
+| M3 | Phase 3 + 4 | struct + 方法 + 数组 + 聚合 ABI |
+| M4 | Phase 5 | Box / Vec / clone / eq |
+| M5 | Phase 6 | 官方 IR 语料全量 |
+
+---
+
+## 7. 测试与调试闭环
+
+### 7.1 本地单文件
+
+```sh
+make compiler
+
+./scripts/rxc --stage ir -o /tmp/a.ll path/to/file.rx
+llvm-as /tmp/a.ll -o /dev/null
+```
+
+### 7.2 用 clang 编译
+
+```sh
+clang-22 -S -x ir \
+  --target=riscv32-unknown-none-elf \
+  -march=rv32im -mabi=ilp32 -O0 \
+  /tmp/a.ll -o /tmp/a.s
+```
+
+### 7.3 官方 runner
+
+```sh
+make test STAGE=ir FILTER=official:codegen:builtin-io
+```
+
+注意：
+
+- `config.mk` 的 `IR` 最终要使用 `dist/rxc.jar`（评测机没有 kotlinc）；
+- 改完源码后必须 `make dist`，否则评测机跑的是旧二进制；
+- `dist/` 目前是 2026-11-10 的旧产物，实现 IR 后要刷新。
+
+### 7.4 本地快速回归
+
+建议新增 `scripts/check_ir.py`：
+
+- 用 `./scripts/rxc --stage ir` 逐条生成 `.ll`；
+- 可选调用 `clang`/`llvm-as` 做语法检查；
+- 统计 exit 3（未实现）的用例，按目录输出进度；
+- 不依赖 REIMU，适合每个 Phase 的快速反馈。
+
+### 7.5 调试顺序
+
+1. `llvm-as` 报语法/类型错误：先看行号，修 IR 打印或指令构造；
+2. clang 能编译但输出错：缩到最小用例，对照 C 的 `clang -S -emit-llvm` 输出；
+3. 输出对但程序崩溃：检查 `alloca` 位置、块终结、`ret`、`malloc` 大小、`memcpy` 长度；
+4. 全量失败集中在某类用例：先补该类 AST 节点的 lowering，不要逐个打补丁。
+
+---
+
+## 8. 风险与未决问题
+
+| 风险/问题 | 当前决定 |
+| --- | --- |
+| bool 用 `i1` 还是 `i8` | 用 `i1`，与 `LayoutPass` 和 `icmp` 一致 |
+| Vec 用内联还是指针句柄 | 内联 `{ptr, i32, i32}`，size 12/align 4 |
+| Vec 字段顺序 | 冻结为 data, len, cap |
+| 聚合传参 | 调用方复制，传 `ptr` |
+| 聚合返回 | sret 隐藏参数，函数返回 `void` |
+| I/O 用 `print_i32` 还是 printf | 用 `RuntimeNames` 的 printf/scanf |
+| 是否 free | 规范允许泄漏，先不 free |
+| 是否用 phi | 先不用；alloca + 结果槽 |
+| 零长数组 `[T; 0]` | Phase 6 处理；先用 `[0 x T]`，必要时用 1 字节占位 |
+| 按值 self 的 move | 先复制；语义阶段已保证 move 后不再使用源 |
+| `NeverType` 返回 | 用 `void` + `unreachable`，Phase 6 校准 |
+| 本机工具链 | `clang/llvm-as/reimu` 尚未安装；先做 golden 对比，端到端交给评测机或安装后验证 |
+| `dist/` 过期 | 实现 IR 后运行 `make dist` 并提交 |
+
+核心不变式：
+
+> accepted program 的 SemanticModel 必须是完整的。
+> IR 遇到缺失的侧表项、未知类型、无法解释的类型不一致时，**报错并退出 3**，
+> 不要静默生成“看起来能跑”的 IR。
+
+---
+
+## 9. 下一步
+
+先只做 **Phase 0**：
+
+1. `rx/ir` 数据结构和 `IrPrinter`；
+2. `--stage ir -o`；
+3. `fn main() {}` 生成可被 `llvm-as`/clang 接受的 `.ll`；
+4. `scripts/check_ir.py` 能跑通一个空程序。
+
+这个里程碑很小，但把后面的“打印、类型、命名、CLI、验收”都固定下来了。
+之后再按 Phase 1 做 `print_i32(1 + 2)`，逐步加控制流和聚合。
