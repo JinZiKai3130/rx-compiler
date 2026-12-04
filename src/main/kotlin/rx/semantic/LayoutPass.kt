@@ -18,8 +18,9 @@ import rx.ast.*
  * | 类型 | size | align |
  * |---|---|---|
  * | `i32/u32/isize/usize` | 4 | 4 |
- * | `bool` | 4 | 4 |
- * | `&T` / `&mut T` / `Box<T>` / `Vec<T>` | 4 | 4 |
+ * | `bool` | 1 | 1 |
+ * | `&T` / `&mut T` / `Box<T>` | 4 | 4 |
+ * | `Vec<T>`（内联 ptr+cap+len） | 12 | 4 |
  * | `()` / `!` | 0 | 1 |
  * | `[T; N]` | `size(T) * N` | `align(T)` |
  *
@@ -81,11 +82,16 @@ class LayoutPass(private val ctx: SemanticContext) {
      */
     private fun sizeAlign(type: Type, span: Span): Pair<Int, Int> = when (type) {
         is IntegerType -> type.bits / 8 to type.bits / 8
-        BoolType -> 4 to 4
+        // LLVM 的 i1 在内存中占 1 字节、align 1；IR 可用 i1/i8 表示，布局必须与这里一致。
+        BoolType -> 1 to 1
         UnitType, NeverType -> 0 to 1
 
-        // 引用 / Box / Vec 都按 4 字节句柄处理；指向的内容不在本 struct 内联。
-        is RefType, is BoxType, is VecType -> 4 to 4
+        // 引用 / Box 是 1 个指针（RV32 4 字节）；指向的内容不在本 struct 内联。
+        is RefType, is BoxType -> 4 to 4
+
+        // 与 Rust 的 Vec<T> 一致：header（data/cap/len）内联在 Vec 值里，
+        // 元素数组在堆上。RV32 上 3 个 word = 12 字节、align 4。
+        is VecType -> 12 to 4
 
         is ArrayType -> {
             val (elementSize, elementAlign) = sizeAlign(type.element, span)

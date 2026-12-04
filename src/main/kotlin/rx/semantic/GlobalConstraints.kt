@@ -57,7 +57,7 @@ class GlobalConstraints(private val ctx: SemanticContext) {
         layoutState[s] = State.DONE
     }
 
-    /** 只把"内联"的结构体吐出来；&T / Box / Vec 是句柄，到此为止。 */
+    /** 只沿"内联边"走；&T / Box / Vec 管理的 T 不在本结构体内联，到此为止。 */
     private fun inlineStructs(type: Type): List<StructSymbol> = when (type) {
         is StructType -> listOfNotNull(ctx.globals.lookupType(type.name) as? StructSymbol)
         is ArrayType  -> inlineStructs(type.element)

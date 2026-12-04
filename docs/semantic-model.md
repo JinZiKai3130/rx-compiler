@@ -224,7 +224,7 @@ enum class AdjustmentStep {
 Phase 6 实现备注：
 
 - identity（`from == to`）不写侧表；`ModelBuilder.recordAdjustment` 只接收非 identity 的记录。
-- `planAdjustment` 除了 `assignable` 的引用弱化 / Box 收敛，还覆盖运算符站点上的 `&T → T`（`[DEREF_REF]`，例如 `x += &y`）。
+- `planAdjustment` 除了 `assignable` 的引用弱化 / Box 收敛，还覆盖运算符站点上的 `&T → T`（`[DEREF_REF]`，例如 `x += &y`、`&a + &b`、`-&a`、`x <<= &y`）。
 - `REBORROW_MUT` 需要 place/权限上下文，只出现在 `ReceiverAdjustment.steps`，不由 `planAdjustment` 猜测。
 - `if` 分支、`loop` 的 break 载荷、数组元素等 LUB 调整记录在**分支/载荷/元素表达式**上，不记录在 `if` / `loop` / 数组节点上；整个表达式再被外层使用时，外层站点会单独记录。
 - 函数体的块结果也会向返回类型记录一次 adjustment。
@@ -512,35 +512,38 @@ class FieldLayout(
 )
 ```
 
-建议布局约定（非规范强制，IR 前敲定）：
+建议布局约定（非规范强制，已按 Rust 的方案敲定）：
 
-- `i32/u32/isize/usize/bool/&T/&mut T/Box<T>`：4 字节，align 4；
+- `i32/u32/isize/usize/&T/&mut T/Box<T>`：4 字节，align 4；
+- `bool`：1 字节，align 1（与 LLVM `i1`/`i8` 的内存布局一致）；
 - `()`：0 字节，align 1（测试排除零尺寸数据）；
 - `[T; N]`：`size(T) * N`，align = align(T)；
 - struct：字段按声明顺序依次对齐，整体 size 向上取整到 align；
-- `Vec<T>`：4 字节句柄（见 3.5.2）；
+- `Vec<T>`：内联 3 个 word（数据指针 + 容量 + 长度），RV32 上 12 字节、align 4（见 3.5.2）；
 - `Box<T>`：4 字节指针。
 
 > 说明：规范没有要求具体 size/alignment；测试只关心值的语义（例如相等忽略 padding），所以这里可以选择最简单的约定。
 
-#### 3.5.2 `Box` / `Vec` 表示（建议）
+#### 3.5.2 `Box` / `Vec` 表示（已按 Rust 方案敲定）
 
 - `Box<T>`：`ptr`，指向一块 `size(T)` 的堆内存；`Box::new` 调 `malloc`，把值写进去。
-- `Vec<T>`：`ptr`，指向堆上的 header `{ data: ptr, len: i32, cap: i32 }`。
-  - `Vec::new()` 分配 header，`data = null, len = 0, cap = 0`；
+- `Vec<T>`：**内联 3 个 word 的聚合**（与 Rust `Vec<T>` 一致），RV32 上为 12 字节、align 4。
+  - header（数据指针 + 容量 + 长度）内联在 Vec 值里；元素数组在堆上；
+  - `Vec::new()` 不额外分配 header，只把内联的 `data = null`（或 dangling）、`len = 0`、`cap = 0`；
   - `push` 在 `len == cap` 时扩容（例如 `max(4, cap * 2)`），`malloc` 新 data，bit-copy 旧 data，旧 data 可泄漏；
   - `remove` 返回元素，后续元素前移；
-  - `len` / `is_empty` 读 header；
-  - 索引通过 `data + index * size(T)`。
+  - `len` / `is_empty` 读内联的 len 字段；
+  - 索引通过 `data + index * size(T)`；
+  - 移动 Vec 按值复制这 3 个 word（所有权转移）；`clone` 深拷贝元素。
 - 规范允许堆泄漏，不要求 free/drop；因此 IR 不需要生成析构代码。
 
-这样 `Box<T>` 和 `Vec<T>` 都是 4 字节句柄，布局最简单。最终以 IR 设计为准。
+这样 `Box<T>` 是 4 字节指针，`Vec<T>` 是 12 字节内联聚合（RV32）；字段顺序（如 `{data, cap, len}` 或 `{data, len, cap}`）是 IR 内部约定，写进 IR 文档并全局一致即可。
 
 #### 3.5.3 函数 ABI（建议）
 
 - 所有用户函数都是内部函数，可以自定义调用约定；
-- 标量/引用/`Box`/`Vec` 句柄按值传递（`i32`）；
-- struct/array 按值传递时，调用者在自己的栈帧里复制一份，传指针给被调者；返回聚合时用 `sret` 指针；
+- 标量 / 引用 / `Box<T>` 按值传递（`i32` / `ptr`）；
+- struct / array / `Vec<T>` 按值传递时，调用者在自己的栈帧里复制一份，传指针给被调者；返回聚合时用 `sret` 指针；
 - `&self` / `&mut self` 传指针；
 - `self` 按值传时，调用者在栈上复制后传指针（或按 IR 约定）；
 - 导出入口固定为 C ABI：
@@ -965,11 +968,11 @@ struct 的 align = 最大字段 align，size 向上取整到 align；空 struct 
 - `tests/official/codegen`：**60/60** 通过 model 验证；
 - 手工抽查（`Empty` / `Inner { bool, [i32; 3] }` / `Outer { i32, Empty, Inner, &mut i32, Box<i32>, Vec<bool> }`）：
   - `Inner`：bool@0、数组@4、size 16、align 4；
-  - `Outer`：offset 0/4/4/20/24/28、size 32、align 4；
+  - `Outer`：offset 0/4/4/20/24/28、size 40、align 4（Vec 现在内联 12 字节）；
 - `make compiler` 通过。
 
 > 说明：`offset` / `size` 只是 IR 生成 GEP / alloca 的输入，不改变语义检查结果；
-> `bool` 的 4 字节与 `Vec` 的 4 字节句柄是当前 IR 约定（见 §9.4/§9.5）。
+> `bool` 的 1 字节与 `Vec` 的 12 字节内联聚合（RV32）是当前 IR 约定（见 §9.4/§9.5）。
 
 ### Phase 5：控制流（已完成，2026-12-02）
 
@@ -1027,6 +1030,7 @@ Phase 6 实际落地内容：
 
 - `let x: T = e` 的 `e`；
 - 普通赋值 RHS、复合赋值的算术/位运算 RHS；
+- 一元 `-` / `!`、算术/位运算/移位运算符的操作数，以及移位复合赋值（`<<=` / `>>=`）的 RHS（`&T → T`，`[DEREF_REF]`）；
 - 函数/方法/构造器实参；
 - 结构体字段值、数组元素；
 - `return` 值、`break` 载荷；
@@ -1282,8 +1286,8 @@ done
 1. **`ExprNode.type` 与侧表重复**：本文档选择保留 `ExprNode.type`（已有字段，无包依赖），侧表只存新产物。不要同时维护两份类型。
 2. **`TypeRefNode` 缓存与 `Self`**：同一个 `TypeRefNode` 只能在一个上下文解析；二次解析结果不一致时 assert。
 3. **coercion 记录的工作量**：先记录影响 IR 的调整（引用/Box 解引用），identity 可省略；`join` 的 LUB 调整后续补齐。
-4. **布局约定**：bool 4 字节、`Vec` 句柄等是建议，不是规范强制；IR 前敲定并写进 IR 文档。
-5. **`Vec` 表示**：header 分配 vs 内联 `{data,len,cap}`；本文档建议 4 字节句柄，简化 ABI。
+4. **布局约定**：已按 Rust 方案敲定 bool 1 字节、`Vec` 内联 3-word 聚合；IR 必须与 `LayoutPass` 使用同一套 size/align。
+5. **`Vec` 表示**：采用 Rust 风格的内联 `{data, cap, len}`（RV32 12 字节/align 4）；不再使用 4 字节句柄。
 6. **derive 递归**：`Box`/`Vec` 递归类型要惰性生成，避免无限展开；用户方法与 derived 方法的竞争按规范 UB 处理（测试排除）。
 7. **拒绝行为变化**：Phase 1–7 只记录、不改变检查；Phase 8 的修正要逐条跑全量语料。
 8. **`Scope` 暴露**：IR 不需要 `Scope` 树；如果后续调试需要，可以额外导出只读视图。
@@ -1298,8 +1302,9 @@ done
 | 类型 | size | align |
 |---|---|---|
 | `i32/u32/isize/usize` | 4 | 4 |
-| `bool` | 4 | 4 |
-| `&T` / `&mut T` / `Box<T>` / `Vec<T>` | 4 | 4 |
+| `bool` | 1 | 1 |
+| `&T` / `&mut T` / `Box<T>` | 4 | 4 |
+| `Vec<T>`（内联 ptr+cap+len，RV32） | 12 | 4 |
 | `()` | 0 | 1 |
 | `[T; N]` | `size(T) * N` | `align(T)` |
 | struct | 字段顺序累加 + 尾部对齐 | 最大字段 align |

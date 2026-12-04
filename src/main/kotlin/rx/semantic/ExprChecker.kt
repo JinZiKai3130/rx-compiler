@@ -298,6 +298,8 @@ class ExprChecker(
                 node.operand.span,
                 "unary '-' operand",
             )
+            // 共享引用在算术/位运算里按被指值使用：给 IR 记一条 DEREF_REF。
+            recordAdjustment(node.operand, operand)
             if (operand != UnknownType) {
                 val integer = operand as? IntegerType
                     ?: throw SemanticError(
@@ -320,6 +322,8 @@ class ExprChecker(
                 node.operand.span,
                 "unary '!' operand",
             )
+            // 与 NEG 相同：引用操作数按被指值参与位运算。
+            recordAdjustment(node.operand, operand)
             if (operand != UnknownType && operand !is IntegerType && operand != BoolType) {
                 throw SemanticError(
                     node.operand.span,
@@ -344,11 +348,13 @@ class ExprChecker(
 
     private fun checkArithmetic(node: BinaryExprNode, expected: Type?): Type {
         val left = stripSharedRef(check(node.left, expected), node.left.span, "left operand")
+        recordAdjustment(node.left, left)
         val right = stripSharedRef(
             check(node.right, left.takeIf { it is IntegerType }),   // 用剥过引用的左类型当期望
             node.right.span,
             "right operand",
         )
+        recordAdjustment(node.right, right)
 
         val type = mergeOperandTypes(left, right, node.span)
         if (type != UnknownType && type !is IntegerType) {
@@ -359,11 +365,13 @@ class ExprChecker(
 
     private fun checkBitwise(node: BinaryExprNode, expected: Type?): Type {
         val left = stripSharedRef(check(node.left, expected), node.left.span, "left operand")
+        recordAdjustment(node.left, left)
         val right = stripSharedRef(
             check(node.right, left.takeIf { it is IntegerType || it == BoolType }),
             node.right.span,
             "right operand",
         )
+        recordAdjustment(node.right, right)
 
         val type = mergeOperandTypes(left, right, node.span)
         if (type != UnknownType && type !is IntegerType && type != BoolType) {
@@ -374,7 +382,9 @@ class ExprChecker(
 
     private fun checkShift(node: BinaryExprNode, expected: Type?): Type {
         val left = stripSharedRef(check(node.left, expected), node.left.span, "shift left operand")
+        recordAdjustment(node.left, left)
         val count = stripSharedRef(check(node.right), node.right.span, "shift count")
+        recordAdjustment(node.right, count)
 
         if (left != UnknownType && left !is IntegerType) {
             throw SemanticError(node.left.span, "shift left operand must be an integer, found $left")
@@ -540,6 +550,8 @@ class ExprChecker(
                         "shift count must be an integer, found $rhs",
                     )
                 }
+                // 计数按剥掉共享引用后的整数使用，与左操作数同型无关。
+                recordAdjustment(node.value, rhs)
             }
 
             AssignOp.ASSIGN -> Unit
