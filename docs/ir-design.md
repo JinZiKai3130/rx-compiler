@@ -1,7 +1,7 @@
 # Rx 编译器 IR 生成设计（`--stage ir`）
 
 > 状态：设计完成；Phase 0 核心已实现并通过 LLVM 22 `llvm-as` 验证（2026-12-04），
-> 本地 runner 与共享布局 API 待补。
+> Phase 1a 标量 lowering 已通过 `llvm-as`（2026-12-05）；本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
 > 所有 accepted 的 semantic/codegen 程序都能通过 `--verify-model`。
@@ -522,6 +522,12 @@ clang-22 -S -x ir --target=riscv32-unknown-none-elf \
 ### Phase 1：标量表达式、局部变量、函数调用（M1）
 
 **目标：** `print_i32(1 + 2)` 输出 `3`。
+
+**当前进度（2026-12-05，Phase 1a）：** 已实现整数字面量、bool 字面量、局部变量
+`alloca/load/store`、`let`、路径（局部/常量）、一元 `- !`、二元算术/位运算/移位/比较、
+`print_i32` / `println_i32`。`fn main() { let x = 1 + 2 * 3; println_i32(x); }`
+生成的 `.ll` 已通过 LLVM 22 `llvm-as`。尚未实现：函数参数、用户函数调用、`get_i32`、
+赋值、`as`、`return`、`&&/||`（Phase 1b / Phase 2）。
 
 工作：
 

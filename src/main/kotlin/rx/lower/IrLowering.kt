@@ -1,62 +1,179 @@
 package rx.lower
 
-import rx.ast.I32Type
-import rx.ast.UnitType
-import rx.ir.IrBuilder
-import rx.ir.IrFunction
-import rx.ir.IrGlobalRef
-import rx.ir.IrInstr
-import rx.ir.IrIntConst
-import rx.ir.IrModule
-import rx.ir.IrUnsupported
-import rx.semantic.FunctionInfo
-import rx.semantic.SemanticModel
+import rx.ast.*
+import rx.ir.*
+import rx.semantic.*
 
-/** Phase 0：只 lowering 空函数体，并生成 main 包装器。 */
+private const val FMT_INT = "rx\$fmt\$int"
+private const val FMT_INTLN = "rx\$fmt\$intln"
+private val PTR = RefType(false, UnitType)
+
+/** Phase 1a：标量表达式、局部变量和内建输出。 */
 class IrLowering(private val model: SemanticModel) {
 
     fun lower(): IrModule {
-        if (model.entry == null) throw IrUnsupported("no entry function 'main'")
-
         val module = IrModule()
-        for (info in model.functions) {
-            module.definitions += lowerFunction(info)
-        }
+        module.globals += IrGlobalString(FMT_INT, RuntimeNames.PRINT_I32_FORMAT)
+        module.globals += IrGlobalString(FMT_INTLN, RuntimeNames.PRINTLN_I32_FORMAT)
+        module.declarations += IrFunction(
+            RuntimeNames.PRINTF,
+            I32Type,
+            listOf(IrParam("", PTR)),
+            isDefinition = false,
+            vararg = true,
+        )
+
+        for (info in model.functions) module.definitions += ScalarLowering(model, info).lower()
         module.definitions += mainWrapper()
         return module
     }
 
-    /** Phase 0 只接受空函数体；其他情况明确报“尚未实现”。 */
-    private fun lowerFunction(info: FunctionInfo): IrFunction {
-        val signature = info.signature
-            ?: throw IrUnsupported("function '${info.node.name}' has no signature")
-        if (info.params.isNotEmpty() || signature.selfParam != null) {
-            throw IrUnsupported("function '${info.node.name}': parameters are not implemented yet")
-        }
-        if (info.node.body.statements.isNotEmpty() || info.node.body.tail != null) {
-            throw IrUnsupported("function '${info.node.name}': body lowering is not implemented yet")
-        }
-
-        val fn = IrFunction(
-            name = info.mangledName,
-            returnType = signature.returnType.takeUnless { it == UnitType },
-        )
-        IrBuilder(fn).ret()
-        return fn
-    }
-
-    /** 源码 main 已改名为 rx$main；这里生成机器入口 main。 */
     private fun mainWrapper(): IrFunction {
         val fn = IrFunction(name = "main", returnType = I32Type)
         val builder = IrBuilder(fn)
-        builder.emit(
-            IrInstr(
-                op = "call",
-                type = UnitType,
-                operands = listOf(IrGlobalRef("rx\$main")),
-            ),
-        )
+        builder.call(IrGlobalRef("rx\$main"), emptyList(), UnitType)
         builder.ret(IrIntConst(0))
         return fn
     }
+}
+
+private class ScalarLowering(
+    private val model: SemanticModel,
+    private val info: FunctionInfo,
+) {
+    private val signature = info.signature!!
+    private val fn = IrFunction(info.mangledName, signature.returnType.takeUnless { it == UnitType })
+    private val builder = IrBuilder(fn)
+    private val slots = HashMap<LocalSymbol, IrTemp>()
+
+    fun lower(): IrFunction {
+        if (signature.selfParam != null || info.params.isNotEmpty()) {
+            throw IrUnsupported("function '${info.node.name}': parameters are not implemented yet")
+        }
+        for (local in info.locals) { // 先把所有局部变量拿出来，进行alloca
+            if (local.type == UnitType) continue
+            if (!isScalar(local.type)) throw IrUnsupported("local '${local.name}': type ${local.type} is not supported yet")
+            slots[local] = builder.alloca(local.type, alignOf(local.type))
+        }
+
+        val body = info.node.body
+        for (stmt in body.statements) { // 检测当前块是否出现了break这些东西，导致后面不可达
+            // 不可达的部分直接丢掉，不需要lower
+            if (builder.current.terminator != null) break
+            lowerStmt(stmt)
+        }
+        if (builder.current.terminator == null) {
+            val tail = body.tail?.let { lowerScalar(it) }
+            if (signature.returnType == UnitType) builder.ret() else builder.ret(tail!!)
+        }
+        return fn
+    }
+
+    private fun lowerStmt(stmt: StmtNode) {
+        when (stmt) {
+            is LetNode -> {
+                val symbol = model.localOf(stmt)
+                val value = lowerScalar(stmt.initializer)
+                if (value != null) builder.store(symbol.type, value, slots.getValue(symbol))
+            }
+            is ExprStmtNode -> lowerScalar(stmt.expr)
+            else -> throw IrUnsupported("statement ${stmt::class.simpleName} is not implemented yet")
+        }
+    }
+
+    private fun lowerScalar(expr: ExprNode): IrValue? = when (expr) {
+        is IntLitNode -> IrIntConst(expr.value.toInt())
+        is BoolLitNode -> IrBoolConst(expr.value)
+        is UnitLitNode -> null
+        is PathExprNode -> path(expr)
+        is UnaryExprNode -> unary(expr)
+        is BinaryExprNode -> binary(expr)
+        is CallExprNode -> call(expr)
+        else -> throw IrUnsupported("expression ${expr::class.simpleName} is not implemented yet")
+    }
+
+    private fun path(expr: PathExprNode): IrValue? = when (val binding = model.bindingOf(expr)) {
+        is PathBinding.LocalValue -> {
+            val type = binding.symbol.type
+            if (type == UnitType) null else builder.load(type, slots.getValue(binding.symbol))
+        }
+        is PathBinding.GlobalConstant -> when (val value = model.constValue(binding.symbol)) {
+            is ConstValue.IntValue -> IrIntConst(value.value.toInt(), value.type)
+            is ConstValue.BoolValue -> IrBoolConst(value.value)
+        }
+        else -> throw IrUnsupported("path ${binding::class.simpleName} is not implemented yet")
+    }
+
+    private fun unary(expr: UnaryExprNode): IrValue {
+        val value = lowerScalar(expr.operand) ?: throw IrUnsupported("unit operand in unary expression")
+        val type = model.typeOf(expr.operand)
+        return when (expr.op) {
+            UnOp.NEG -> builder.binary("sub", type, IrIntConst(0), value)
+            UnOp.NOT -> if (type == BoolType) builder.binary("xor", type, value, IrBoolConst(true))
+            else builder.binary("xor", type, value, IrIntConst(-1))
+            UnOp.DEREF -> throw IrUnsupported("deref is not implemented yet")
+        }
+    }
+
+    private fun binary(expr: BinaryExprNode): IrValue {
+        if (expr.op == BinOp.AND || expr.op == BinOp.OR) {
+            throw IrUnsupported("short-circuit &&/|| is not implemented yet")
+        }
+        val left = lowerScalar(expr.left) ?: throw IrUnsupported("unit operand in binary expression")
+        val right = lowerScalar(expr.right) ?: throw IrUnsupported("unit operand in binary expression")
+        val type = model.typeOf(expr.left)
+        val integer = type as? IntegerType
+        return when (expr.op) {
+            BinOp.ADD -> builder.binary("add", type, left, right)
+            BinOp.SUB -> builder.binary("sub", type, left, right)
+            BinOp.MUL -> builder.binary("mul", type, left, right)
+            BinOp.DIV -> builder.binary(if (integer!!.signed) "sdiv" else "udiv", type, left, right)
+            BinOp.MOD -> builder.binary(if (integer!!.signed) "srem" else "urem", type, left, right)
+            BinOp.SHL -> builder.binary("shl", type, left, mask(right, type))
+            BinOp.SHR -> builder.binary(if (integer!!.signed) "ashr" else "lshr", type, left, mask(right, type))
+            BinOp.BIT_AND -> builder.binary("and", type, left, right)
+            BinOp.BIT_OR -> builder.binary("or", type, left, right)
+            BinOp.BIT_XOR -> builder.binary("xor", type, left, right)
+            BinOp.EQ -> builder.binary("icmp", type, left, right, listOf("eq"))
+            BinOp.NE -> builder.binary("icmp", type, left, right, listOf("ne"))
+            BinOp.LT -> builder.binary("icmp", type, left, right, listOf(if (integer!!.signed) "slt" else "ult"))
+            BinOp.LE -> builder.binary("icmp", type, left, right, listOf(if (integer!!.signed) "sle" else "ule"))
+            BinOp.GT -> builder.binary("icmp", type, left, right, listOf(if (integer!!.signed) "sgt" else "ugt"))
+            BinOp.GE -> builder.binary("icmp", type, left, right, listOf(if (integer!!.signed) "sge" else "uge"))
+            BinOp.AND, BinOp.OR -> error("handled above")
+        }
+    }
+
+    private fun mask(value: IrValue, type: Type): IrValue =
+        builder.binary("and", type, value, IrIntConst(31))
+
+    private fun call(expr: CallExprNode): IrValue? = when (val target = model.callTargetOf(expr)) {
+        is CallTarget.BuiltinFunction -> builtin(target.symbol.name, expr)
+        else -> throw IrUnsupported("call target ${target::class.simpleName} is not implemented yet")
+    }
+
+    private fun builtin(name: String, expr: CallExprNode): IrValue? = when (name) {
+        "print_i32" -> {
+            printf(FMT_INT, expr.args[0])
+            null
+        }
+        "println_i32" -> {
+            printf(FMT_INTLN, expr.args[0])
+            null
+        }
+        else -> throw IrUnsupported("builtin '$name' is not implemented yet")
+    }
+
+    private fun printf(format: String, arg: ExprNode) {
+        val value = lowerScalar(arg) ?: throw IrUnsupported("cannot print a unit value")
+        builder.call(
+            IrGlobalRef(RuntimeNames.PRINTF),
+            listOf(IrGlobalRef(format, PTR), value),
+            I32Type,
+            listOf("i32 (ptr, ...)"),
+        )
+    }
+
+    private fun isScalar(type: Type) = type is IntegerType || type == BoolType
+    private fun alignOf(type: Type) = if (type == BoolType) 1 else 4
 }

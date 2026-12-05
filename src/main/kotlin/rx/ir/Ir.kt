@@ -47,6 +47,7 @@ class IrFunction(
     val returnType: Type?,
     val params: List<IrParam> = emptyList(),
     val isDefinition: Boolean = true,
+    val vararg: Boolean = false,
 ) {
     val blocks = mutableListOf<IrBlock>()
 
@@ -54,8 +55,11 @@ class IrFunction(
     val entryAllocas = mutableListOf<IrInstr>()
 }
 
-/** 整个 .ll 文件。Phase 0 还没有类型定义和全局变量。 */
+data class IrGlobalString(val name: String, val value: String)
+
+/** 整个 .ll 文件。 */
 class IrModule {
+    val globals = mutableListOf<IrGlobalString>()
     val declarations = mutableListOf<IrFunction>()
     val definitions = mutableListOf<IrFunction>()
 }
@@ -72,6 +76,34 @@ class IrBuilder(private val function: IrFunction) {
     private var blockCount = 0
 
     fun temp(type: Type): IrTemp = IrTemp("%t${tempCount++}", type)
+
+    fun alloca(type: Type, align: Int): IrTemp {
+        val slot = temp(RefType(false, type))
+        function.entryAllocas += IrInstr("alloca", result = slot, type = type, attrs = listOf("align $align"))
+        return slot
+    }
+
+    fun load(type: Type, ptr: IrValue): IrTemp {
+        val value = temp(type)
+        emit(IrInstr("load", result = value, type = type, operands = listOf(ptr)))
+        return value
+    }
+
+    fun store(type: Type, value: IrValue, ptr: IrValue) {
+        emit(IrInstr("store", type = type, operands = listOf(value, ptr)))
+    }
+
+    fun binary(op: String, type: Type, left: IrValue, right: IrValue, attrs: List<String> = emptyList()): IrTemp {
+        val result = temp(if (op == "icmp") BoolType else type)
+        emit(IrInstr(op, result = result, type = type, operands = listOf(left, right), attrs = attrs))
+        return result
+    }
+
+    fun call(callee: IrGlobalRef, args: List<IrValue>, ret: Type, attrs: List<String> = emptyList()): IrTemp? {
+        val result = if (ret == UnitType) null else temp(ret)
+        emit(IrInstr("call", result = result, type = ret, operands = listOf(callee) + args, attrs = attrs))
+        return result
+    }
 
     fun newBlock(hint: String): IrBlock {
         val block = IrBlock("$hint${blockCount++}")
@@ -120,6 +152,8 @@ class IrPrinter {
         appendLine("target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\"")
         appendLine("target triple = \"riscv32-unknown-none-elf\"")
         appendLine()
+        for (g in module.globals) appendLine(global(g))
+        if (module.globals.isNotEmpty()) appendLine()
         for (fn in module.declarations) appendLine(declare(fn))
         if (module.declarations.isNotEmpty()) appendLine()
         for (fn in module.definitions) {
@@ -146,14 +180,19 @@ class IrPrinter {
 
     private fun retType(fn: IrFunction): String = fn.returnType?.let(::llvmType) ?: "void"
 
-    private fun params(fn: IrFunction): String =
-        fn.params.joinToString(", ") { "${llvmType(it.type)} %${it.name}" }
+    private fun params(fn: IrFunction): String {
+        val base = fn.params.joinToString(", ") {
+            if (it.name.isEmpty()) llvmType(it.type) else "${llvmType(it.type)} %${it.name}"
+        }
+        return if (!fn.vararg) base else if (base.isEmpty()) "..." else "$base, ..."
+    }
 
     private fun instr(i: IrInstr): String {
         val result = i.result?.let { "${it.name} = " } ?: ""
         val type = i.type?.let(::llvmType)
         return when (i.op) {
-            "alloca" -> "  ${result}alloca $type${attrs(i)}"
+            "alloca" -> "  ${result}alloca $type" +
+                if (i.attrs.isEmpty()) "" else ", " + i.attrs.joinToString(" ")
             "load" -> "  ${result}load $type, ${operand(i.operands[0])}"
             "store" -> "  store $type ${bare(i.operands[0])}, ${operand(i.operands[1])}"
             "call" -> call(i)
@@ -166,8 +205,22 @@ class IrPrinter {
         val callee = i.operands.first() as IrGlobalRef
         val result = i.result?.let { "${it.name} = " } ?: ""
         val ret = i.type?.let(::llvmType) ?: "void"
+        val sig = if (i.attrs.isEmpty()) ret else i.attrs.joinToString(" ")
         val args = i.operands.drop(1).joinToString(", ") { operand(it) }
-        return "  ${result}call $ret @${callee.name}($args)"
+        return "  ${result}call $sig @${callee.name}($args)"
+    }
+
+    private fun global(g: IrGlobalString): String {
+        val escaped = buildString {
+            for (c in g.value) when (c) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\22")
+                '\n' -> append("\\0A")
+                else -> append(c)
+            }
+            append("\\00")
+        }
+        return "@${g.name} = private unnamed_addr constant [${g.value.length + 1} x i8] c\"$escaped\""
     }
 
     private fun attrs(i: IrInstr): String =
