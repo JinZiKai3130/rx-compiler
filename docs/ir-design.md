@@ -1,7 +1,8 @@
 # Rx 编译器 IR 生成设计（`--stage ir`）
 
 > 状态：设计完成；Phase 0 核心已实现并通过 LLVM 22 `llvm-as` 验证（2026-12-04），
-> Phase 1a 标量 lowering 已通过 `llvm-as`（2026-12-05）；本地 runner 与共享布局 API 待补。
+> Phase 1a 标量 lowering、Phase 1b 形参与用户函数调用已通过 `llvm-as`（2026-12-05）；
+> 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
 > 所有 accepted 的 semantic/codegen 程序都能通过 `--verify-model`。
@@ -528,6 +529,14 @@ clang-22 -S -x ir --target=riscv32-unknown-none-elf \
 `print_i32` / `println_i32`。`fn main() { let x = 1 + 2 * 3; println_i32(x); }`
 生成的 `.ll` 已通过 LLVM 22 `llvm-as`。尚未实现：函数参数、用户函数调用、`get_i32`、
 赋值、`as`、`return`、`&&/||`（Phase 1b / Phase 2）。
+
+**当前进度（2026-12-05，Phase 1b 之一）：** 形参与顶层用户函数调用已接通。
+形参在签名里生成 `IrParam("p$i", type)`（生成名 `p0/p1…`，避开 `%tN` 局部名字空间），
+entry 里逐个 `store` 进 alloca 槽，此后参数与 `let` 变量走同一条 load/store 路径。
+`CallTarget.UserFunction` 通过 `model.functionOf(symbol.node).mangledName` 取符号，
+实参从左到右 lower 后发 `call`；Unit 返回值的调用无结果。方法（`self`）仍报未实现。
+验证：含前向引用（`main` 在 callee 前）、void 调用、bool 形参、递归自引用的 `.ll`
+均通过 `llvm-as`。尚未实现：`get_i32`、`return`、赋值、`as`。
 
 工作：
 

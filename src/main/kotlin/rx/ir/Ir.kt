@@ -8,6 +8,9 @@ sealed interface IrValue {
 }
 
 data class IrTemp(val name: String, override val type: Type) : IrValue
+
+/** 函数形参的引用；[name] 是不含 `%` 的局部名（生成名 `p0`/`p1`，避开 `%tN`）。 */
+data class IrParamRef(val name: String, override val type: Type) : IrValue
 data class IrGlobalRef(val name: String, override val type: Type? = null) : IrValue
 data class IrIntConst(val value: Int, override val type: Type = I32Type) : IrValue
 data class IrBoolConst(val value: Boolean, override val type: Type = BoolType) : IrValue
@@ -228,6 +231,7 @@ class IrPrinter {
 
     private fun operand(v: IrValue): String = when (v) {
         is IrTemp -> "${llvmType(v.type)} ${v.name}"
+        is IrParamRef -> "${llvmType(v.type)} %${v.name}"
         is IrGlobalRef -> v.type?.let { "${llvmType(it)} @${v.name}" } ?: "@${v.name}"
         is IrIntConst -> "${llvmType(v.type)} ${v.value}"
         is IrBoolConst -> "i1 ${if (v.value) "true" else "false"}"
@@ -237,6 +241,7 @@ class IrPrinter {
 
     private fun bare(v: IrValue): String = when (v) {
         is IrTemp -> v.name
+        is IrParamRef -> "%${v.name}"
         is IrGlobalRef -> "@${v.name}"
         is IrIntConst -> v.value.toString()
         is IrBoolConst -> if (v.value) "true" else "false"

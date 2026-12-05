@@ -42,18 +42,29 @@ private class ScalarLowering(
     private val info: FunctionInfo,
 ) {
     private val signature = info.signature!!
-    private val fn = IrFunction(info.mangledName, signature.returnType.takeUnless { it == UnitType })
+    private val fn = IrFunction(
+        info.mangledName,
+        signature.returnType.takeUnless { it == UnitType },
+        info.params.mapIndexed { i, param -> IrParam("p$i", param.type) },
+    )
     private val builder = IrBuilder(fn)
     private val slots = HashMap<LocalSymbol, IrTemp>()
 
     fun lower(): IrFunction {
-        if (signature.selfParam != null || info.params.isNotEmpty()) {
-            throw IrUnsupported("function '${info.node.name}': parameters are not implemented yet")
+        if (signature.selfParam != null) {
+            throw IrUnsupported("function '${info.node.name}': methods are not implemented yet")
+        }
+        for (param in info.params) {
+            if (param.type == UnitType) throw IrUnsupported("parameter '${param.name}': unit parameters are not implemented yet")
         }
         for (local in info.locals) { // 先把所有局部变量拿出来，进行alloca
             if (local.type == UnitType) continue
             if (!isScalar(local.type)) throw IrUnsupported("local '${local.name}': type ${local.type} is not supported yet")
             slots[local] = builder.alloca(local.type, alignOf(local.type))
+        }
+        // 形参从 SSA 值搬进栈槽；此后它和 let 变量完全一样，只走 load/store
+        info.params.forEachIndexed { i, param ->
+            builder.store(param.type, IrParamRef("p$i", param.type), slots.getValue(param))
         }
 
         val body = info.node.body
@@ -148,8 +159,16 @@ private class ScalarLowering(
         builder.binary("and", type, value, IrIntConst(31))
 
     private fun call(expr: CallExprNode): IrValue? = when (val target = model.callTargetOf(expr)) {
+        is CallTarget.UserFunction -> userCall(target, expr)
         is CallTarget.BuiltinFunction -> builtin(target.symbol.name, expr)
         else -> throw IrUnsupported("call target ${target::class.simpleName} is not implemented yet")
+    }
+
+    private fun userCall(target: CallTarget.UserFunction, expr: CallExprNode): IrTemp? {
+        val callee = model.functionOf(target.symbol.node)
+        // 对于每一个arg都进行一下lower
+        val args = expr.args.map { lowerScalar(it) ?: throw IrUnsupported("cannot pass a unit value as an argument") }
+        return builder.call(IrGlobalRef(callee.mangledName), args, target.signature.returnType)
     }
 
     private fun builtin(name: String, expr: CallExprNode): IrValue? = when (name) {
