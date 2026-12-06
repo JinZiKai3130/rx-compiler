@@ -107,6 +107,7 @@ private class ScalarLowering(
         is UnaryExprNode -> unary(expr)
         is BinaryExprNode -> binary(expr)
         is CallExprNode -> call(expr)
+        is AssignExprNode -> assign(expr)
         is ReturnExprNode -> ret(expr)
         else -> throw IrUnsupported("expression ${expr::class.simpleName} is not implemented yet")
     }
@@ -147,9 +148,13 @@ private class ScalarLowering(
         }
         val left = lowerScalar(expr.left) ?: throw IrUnsupported("unit operand in binary expression")
         val right = lowerScalar(expr.right) ?: throw IrUnsupported("unit operand in binary expression")
-        val type = model.typeOf(expr.left)
+        return binaryOp(expr.op, model.typeOf(expr.left), left, right)
+    }
+
+    /** 二元运算指令发射；普通二元表达式与复合赋值共用。 */
+    private fun binaryOp(op: BinOp, type: Type, left: IrValue, right: IrValue): IrValue {
         val integer = type as? IntegerType
-        return when (expr.op) {
+        return when (op) {
             BinOp.ADD -> builder.binary("add", type, left, right)
             BinOp.SUB -> builder.binary("sub", type, left, right)
             BinOp.MUL -> builder.binary("mul", type, left, right)
@@ -172,6 +177,48 @@ private class ScalarLowering(
 
     private fun mask(value: IrValue, type: Type): IrValue =
         builder.binary("and", type, value, IrIntConst(31))
+
+    private fun assign(expr: AssignExprNode): IrValue? {
+        val type = model.typeOf(expr.target)
+        if (expr.op == AssignOp.ASSIGN) { // 普通赋值：先算右边，再算左边 place
+            val value = lowerScalar(expr.value)
+            if (builder.current.terminator != null) return null
+            if (type == UnitType || type == NeverType) return null // 没有槽可写
+            builder.store(type, value ?: throw IrUnsupported("cannot store a unit value"), place(expr.target))
+            return null
+        }
+        // 复合赋值：先取 place 和旧值，再算右边
+        val slot = place(expr.target)
+        val current = builder.load(type, slot)
+        val rhs = lowerScalar(expr.value)
+        if (builder.current.terminator != null) return null
+        val result = binaryOp(binOpOf(expr.op), type, current, rhs ?: throw IrUnsupported("unit value in compound assignment"))
+        builder.store(type, result, slot)
+        return null
+    }
+
+    /** 标量 place 的地址：目前只有局部变量（含参数）。 */
+    private fun place(expr: ExprNode): IrTemp = when (expr) {
+        is PathExprNode -> when (val binding = model.bindingOf(expr)) {
+            is PathBinding.LocalValue -> slots.getValue(binding.symbol)
+            else -> throw IrUnsupported("place ${binding::class.simpleName} is not implemented yet")
+        }
+        else -> throw IrUnsupported("place ${expr::class.simpleName} is not implemented yet")
+    }
+
+    private fun binOpOf(op: AssignOp): BinOp = when (op) {
+        AssignOp.ADD_ASSIGN -> BinOp.ADD
+        AssignOp.SUB_ASSIGN -> BinOp.SUB
+        AssignOp.MUL_ASSIGN -> BinOp.MUL
+        AssignOp.DIV_ASSIGN -> BinOp.DIV
+        AssignOp.MOD_ASSIGN -> BinOp.MOD
+        AssignOp.BIT_AND_ASSIGN -> BinOp.BIT_AND
+        AssignOp.BIT_OR_ASSIGN -> BinOp.BIT_OR
+        AssignOp.BIT_XOR_ASSIGN -> BinOp.BIT_XOR
+        AssignOp.SHL_ASSIGN -> BinOp.SHL
+        AssignOp.SHR_ASSIGN -> BinOp.SHR
+        AssignOp.ASSIGN -> error("plain assignment has no binary op")
+    }
 
     private fun call(expr: CallExprNode): IrValue? = when (val target = model.callTargetOf(expr)) {
         is CallTarget.UserFunction -> userCall(target, expr)
