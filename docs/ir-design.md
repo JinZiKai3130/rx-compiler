@@ -607,7 +607,13 @@ Phase 1b 全部完成；下一步：`&&/||`、控制流（Phase 2）。
 
 **当前进度（2026-12-06，Phase 2 之二）：** `while` 接通：`while.cond/while.body/while.end`
 三块，条件指令只生成一份、由回边反复执行；body 未终结则补 `br cond`（回边）；条件发散时
-body 补 `unreachable`；`while` 值为 `()`，返回 null。尚未实现：`loop`、`break`/`continue`、`&&/||`。
+body 补 `unreachable`；`while` 值为 `()`，返回 null。
+
+**当前进度（2026-12-06，Phase 2 之三）：** `loop` / `break` / `continue` 接通：lowering 维护
+`LoopContext` 栈（`LoopInfo → continue/break 标签 + 结果槽`），`break`/`continue` 用
+`model.breakTargetOf/continueTargetOf` 从栈顶向内匹配。`while` 的 continue 跳 cond、无结果槽；
+`loop` 的 continue 跳 body、`break v` 先 store 进结果槽；body 落空则无条件跳回 body；
+没有任何 break 的 `loop` 是发散的（end 补 `unreachable`）。尚未实现：`&&/||`。
 
 注意：不用 `phi`；`if`/`loop` 的结果统一用 alloca 结果槽。
 

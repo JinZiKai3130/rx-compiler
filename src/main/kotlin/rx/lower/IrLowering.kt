@@ -56,6 +56,17 @@ private class ScalarLowering(
     )
     private val builder = IrBuilder(fn)
     private val slots = HashMap<LocalSymbol, IrTemp>()
+    private val loops = ArrayDeque<LoopContext>()
+
+    /** 循环栈项：把语义的 LoopInfo 映射到 lowering 期间才知道的 IR 标签。 */
+    private class LoopContext(
+        val info: LoopInfo,
+        val continueTarget: String,
+        val breakTarget: String,
+        val slot: IrTemp?, // loop 的结果槽；while 没有
+    ) {
+        var broken = false // 本循环是否 lowering 过 break（决定 end 块有无前驱）
+    }
 
     fun lower(): IrFunction {
         if (signature.selfParam != null) {
@@ -160,13 +171,58 @@ private class ScalarLowering(
 
         builder.switchTo(bodyBlock)
         if (condOk) {
+            val ctx = LoopContext(model.loopOf(expr), condBlock.label, endBlock.label, null)
+            loops.addLast(ctx)
             block(expr.block)
+            loops.removeLast()
             if (builder.current.terminator == null) builder.br(condBlock.label)
         } else {
             builder.unreachable() // 条件发散：循环体永远到不了
         }
 
         builder.switchTo(endBlock)
+        return null
+    }
+
+    /** `loop`：body / end 两块，body 末尾无条件跳回自己；`break v` 先把值写结果槽。 */
+    private fun lowerLoop(expr: LoopExprNode): IrValue? {
+        val info = model.loopOf(expr)
+        val type = info.resultType!!
+        val slot = if (type == UnitType || type == NeverType) null else builder.alloca(type, alignOf(type))
+        val bodyBlock = builder.createBlock("loop.body")
+        val endBlock = builder.createBlock("loop.end")
+        val ctx = LoopContext(info, bodyBlock.label, endBlock.label, slot)
+        builder.br(bodyBlock.label)
+
+        builder.switchTo(bodyBlock)
+        loops.addLast(ctx)
+        block(expr.block)
+        loops.removeLast()
+        if (builder.current.terminator == null) builder.br(bodyBlock.label) // 无限循环回边
+
+        builder.switchTo(endBlock)
+        if (!ctx.broken) { // 没有任何 break：loop 发散
+            builder.unreachable()
+            return null
+        }
+        return slot?.let { builder.load(type, it) }
+    }
+
+    private fun lowerBreak(expr: BreakExprNode): IrValue? {
+        val ctx = loops.last { it.info === model.breakTargetOf(expr) }
+        val value = expr.value?.let { lowerScalar(it) } // 将break的取出来
+        if (builder.current.terminator != null) return null
+
+        // 将break的值直接存进slot
+        if (value != null) builder.store(ctx.info.resultType!!, value, ctx.slot!!)
+        builder.br(ctx.breakTarget)
+        ctx.broken = true
+        return null
+    }
+
+    private fun lowerContinue(expr: ContinueExprNode): IrValue? {
+        val ctx = loops.last { it.info === model.continueTargetOf(expr) }
+        builder.br(ctx.continueTarget)
         return null
     }
 
@@ -181,6 +237,9 @@ private class ScalarLowering(
         is CallExprNode -> call(expr)
         is IfExprNode -> lowerIf(expr)
         is WhileExprNode -> lowerWhile(expr)
+        is LoopExprNode -> lowerLoop(expr)
+        is BreakExprNode -> lowerBreak(expr)
+        is ContinueExprNode -> lowerContinue(expr)
         is BlockExprNode -> block(expr)
         is AssignExprNode -> assign(expr)
         is ReturnExprNode -> ret(expr)
