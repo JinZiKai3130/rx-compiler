@@ -127,12 +127,12 @@ class IrBuilder(private val function: IrFunction) {
         current = block
     }
 
-    fun br(target: String) {
+    fun br(target: String) { // 这里是无条件跳转
         check(current.terminator == null) { "terminator after terminator in ${current.label}" }
         current.terminator = IrBr(target)
     }
 
-    fun condBr(cond: IrValue, ifTrue: String, ifFalse: String) {
+    fun condBr(cond: IrValue, ifTrue: String, ifFalse: String) { // 有条件跳转
         check(current.terminator == null) { "terminator after terminator in ${current.label}" }
         current.terminator = IrCondBr(cond, ifTrue, ifFalse)
     }

@@ -604,7 +604,10 @@ Phase 1b 全部完成；下一步：`&&/||`、控制流（Phase 2）。
 不用 phi；无 else 时 false 边直达 merge、无结果槽；`else if` 递归 lowering；
 分支已终结则不补 `br`；两分支都发散时给 merge 补 `unreachable`。
 `IrBuilder` 新增 `createBlock/switchTo/br/condBr/unreachable`；函数体与块表达式共用 `block()`。
-尚未实现：`while`、`loop`/`break`/`continue`、`&&/||`。
+
+**当前进度（2026-12-06，Phase 2 之二）：** `while` 接通：`while.cond/while.body/while.end`
+三块，条件指令只生成一份、由回边反复执行；body 未终结则补 `br cond`（回边）；条件发散时
+body 补 `unreachable`；`while` 值为 `()`，返回 null。尚未实现：`loop`、`break`/`continue`、`&&/||`。
 
 注意：不用 `phi`；`if`/`loop` 的结果统一用 alloca 结果槽。
 

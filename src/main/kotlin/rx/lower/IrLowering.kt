@@ -144,6 +144,32 @@ private class ScalarLowering(
         return slot?.let { builder.load(type, it) }
     }
 
+    /** `while` 恒为 `()`：cond / body / end 三块，body 末尾跳回 cond（回边）。 */
+    private fun lowerWhile(expr: WhileExprNode): IrValue? {
+        val condBlock = builder.createBlock("while.cond")
+        val bodyBlock = builder.createBlock("while.body")
+        val endBlock = builder.createBlock("while.end")
+        builder.br(condBlock.label) // 先无条件跳转到cond的地方
+
+        builder.switchTo(condBlock)
+        val cond = lowerScalar(expr.condition) ?: throw IrUnsupported("unit while condition")
+        val condOk = builder.current.terminator == null
+        // 如果说没有人接控制流（break continue等），就必须回到cond
+        // 这里是因为terminator前面可能会有问题
+        if (condOk) builder.condBr(cond, bodyBlock.label, endBlock.label)
+
+        builder.switchTo(bodyBlock)
+        if (condOk) {
+            block(expr.block)
+            if (builder.current.terminator == null) builder.br(condBlock.label)
+        } else {
+            builder.unreachable() // 条件发散：循环体永远到不了
+        }
+
+        builder.switchTo(endBlock)
+        return null
+    }
+
     private fun lowerScalar(expr: ExprNode): IrValue? = when (expr) {
         is IntLitNode -> IrIntConst(expr.value.toInt())
         is BoolLitNode -> IrBoolConst(expr.value)
@@ -154,6 +180,7 @@ private class ScalarLowering(
         is CastExprNode -> cast(expr)
         is CallExprNode -> call(expr)
         is IfExprNode -> lowerIf(expr)
+        is WhileExprNode -> lowerWhile(expr)
         is BlockExprNode -> block(expr)
         is AssignExprNode -> assign(expr)
         is ReturnExprNode -> ret(expr)
