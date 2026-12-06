@@ -1,7 +1,7 @@
 # Rx 编译器 IR 生成设计（`--stage ir`）
 
 > 状态：设计完成；Phase 0 核心已实现并通过 LLVM 22 `llvm-as` 验证（2026-12-04），
-> Phase 1a 标量 lowering、Phase 1b 形参/用户函数调用/`get_i32`/`return`/赋值 已通过 `llvm-as`（2026-12-06）；
+> Phase 1a 标量 lowering、Phase 1b（形参/用户函数调用/`get_i32`/`return`/赋值/`as`）已通过 `llvm-as`（2026-12-06）；
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -551,7 +551,13 @@ lower 完返回值后发 `ret`（无值发 `ret void`），并向表达式链返
 **当前进度（2026-12-06，Phase 1b 之四）：** 赋值与复合赋值接通：`assign()` 对普通赋值
 先算右边再取 place；复合赋值先 place、load 旧值，再算右边，运算表由 `binary()` 抽出的
 `binaryOp()` 共用（`binOpOf` 把 `AssignOp` 映射到 `BinOp`）。标量 `place()` 目前只支持局部
-变量（含参数）的槽；Unit/Never 目标的赋值直接忽略（无槽可写）。尚未实现：`as`。
+变量（含参数）的槽；Unit/Never 目标的赋值直接忽略（无槽可写）。
+
+**当前进度（2026-12-06，Phase 1b 之五，标量部分收尾）：** `as` 接通：同宽整数转换零指令
+（signedness 是 opcode 属性而非值属性，直接返回原操作数）；`bool as 整数` 发 `zext i1 %v to i32`
+（`IrBuilder.zext` + printer 专用分支，`to` 目标类型存于 attrs）。目标类型读 `model.typeRef`。
+验证：`u32 /= 3` 选 `udiv`、`i32 /= 3` 选 `sdiv`，证明无指令转换仍影响后续 opcode 选择。
+Phase 1b 全部完成；下一步：`&&/||`、控制流（Phase 2）。
 
 工作：
 

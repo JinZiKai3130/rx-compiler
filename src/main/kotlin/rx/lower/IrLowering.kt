@@ -106,6 +106,7 @@ private class ScalarLowering(
         is PathExprNode -> path(expr)
         is UnaryExprNode -> unary(expr)
         is BinaryExprNode -> binary(expr)
+        is CastExprNode -> cast(expr)
         is CallExprNode -> call(expr)
         is AssignExprNode -> assign(expr)
         is ReturnExprNode -> ret(expr)
@@ -177,6 +178,14 @@ private class ScalarLowering(
 
     private fun mask(value: IrValue, type: Type): IrValue =
         builder.binary("and", type, value, IrIntConst(31))
+
+    /** `as`：同宽整数之间零操作（signedness 是 opcode 的属性，不是值的属性）；bool 源需要 zext。 */
+    private fun cast(expr: CastExprNode): IrValue {
+        val value = lowerScalar(expr.expr) ?: throw IrUnsupported("unit operand in cast")
+        val source = model.typeOf(expr.expr)
+        return if (source == BoolType) builder.zext(value, BoolType, model.typeRef(expr.targetType))
+        else value
+    }
 
     private fun assign(expr: AssignExprNode): IrValue? {
         val type = model.typeOf(expr.target)

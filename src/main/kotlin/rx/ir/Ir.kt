@@ -102,6 +102,13 @@ class IrBuilder(private val function: IrFunction) {
         return result
     }
 
+    /** `zext i1 %v to i32`：bool 转整数专用；同宽整数之间不需要任何指令。 */
+    fun zext(value: IrValue, from: Type, to: Type): IrTemp {
+        val result = temp(to)
+        emit(IrInstr("zext", result = result, type = from, operands = listOf(value), attrs = listOf(llvmType(to))))
+        return result
+    }
+
     fun call(callee: IrGlobalRef, args: List<IrValue>, ret: Type, attrs: List<String> = emptyList()): IrTemp? {
         val result = if (ret == UnitType) null else temp(ret)
         emit(IrInstr("call", result = result, type = ret, operands = listOf(callee) + args, attrs = attrs))
@@ -198,6 +205,7 @@ class IrPrinter {
                 if (i.attrs.isEmpty()) "" else ", " + i.attrs.joinToString(" ")
             "load" -> "  ${result}load $type, ${operand(i.operands[0])}"
             "store" -> "  store $type ${bare(i.operands[0])}, ${operand(i.operands[1])}"
+            "zext" -> "  ${result}zext $type ${bare(i.operands[0])} to ${i.attrs[0]}"
             "call" -> call(i)
             else -> "  $result${i.op}${attrs(i)} ${type?.let { "$it " } ?: ""}" +
                 i.operands.joinToString(", ") { bare(it) }
