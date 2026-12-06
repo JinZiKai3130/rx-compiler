@@ -1,7 +1,7 @@
 # Rx 编译器 IR 生成设计（`--stage ir`）
 
 > 状态：设计完成；Phase 0 核心已实现并通过 LLVM 22 `llvm-as` 验证（2026-12-04），
-> Phase 1a 标量 lowering、Phase 1b 形参/用户函数调用/`get_i32` 已通过 `llvm-as`（2026-12-06）；
+> Phase 1a 标量 lowering、Phase 1b 形参/用户函数调用/`get_i32`/`return` 已通过 `llvm-as`（2026-12-06）；
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -541,7 +541,11 @@ entry 里逐个 `store` 进 alloca 槽，此后参数与 `let` 变量走同一�
 **当前进度（2026-12-06，Phase 1b 之二）：** `get_i32` 接通：`declare i32 @scanf(ptr, ...)`；
 lowering 为每个调用开一个 entry 临时槽，先 `store 0`（对应参考实现 `let mut value = 0`，
 EOF 时返回 0），再 `call @scanf(ptr @rx$fmt$int, ptr %slot)`，最后 `load` 出值作为表达式结果。
-尚未实现：`return`、赋值、`as`。
+
+**当前进度（2026-12-06，Phase 1b 之三）：** `return` 接通：`ReturnExprNode` 是终结指令，
+lower 完返回值后发 `ret`（无值发 `ret void`），并向表达式链返回 `null`；所在块的后续语句
+由“块已有 terminator”检查自动跳过（死代码不生成）。Never 类型局部（如 `let x = return 7;` 的 `x`）
+不需要槽。尚未实现：赋值、`as`。
 
 工作：
 

@@ -65,7 +65,7 @@ private class ScalarLowering(
             if (param.type == UnitType) throw IrUnsupported("parameter '${param.name}': unit parameters are not implemented yet")
         }
         for (local in info.locals) { // 先把所有局部变量拿出来，进行alloca
-            if (local.type == UnitType) continue
+            if (local.type == UnitType || local.type == NeverType) continue
             if (!isScalar(local.type)) throw IrUnsupported("local '${local.name}': type ${local.type} is not supported yet")
             slots[local] = builder.alloca(local.type, alignOf(local.type))
         }
@@ -80,8 +80,8 @@ private class ScalarLowering(
             if (builder.current.terminator != null) break
             lowerStmt(stmt)
         }
+        val tail = body.tail?.let { lowerScalar(it) }
         if (builder.current.terminator == null) {
-            val tail = body.tail?.let { lowerScalar(it) }
             if (signature.returnType == UnitType) builder.ret() else builder.ret(tail!!)
         }
         return fn
@@ -107,7 +107,15 @@ private class ScalarLowering(
         is UnaryExprNode -> unary(expr)
         is BinaryExprNode -> binary(expr)
         is CallExprNode -> call(expr)
+        is ReturnExprNode -> ret(expr)
         else -> throw IrUnsupported("expression ${expr::class.simpleName} is not implemented yet")
+    }
+
+    /** `return` 是终结指令：发完 `ret`，当前块就结束了，没有值交给上层。 */
+    private fun ret(expr: ReturnExprNode): IrValue? {
+        val value = expr.value?.let { lowerScalar(it) }
+        if (value == null) builder.ret() else builder.ret(value)
+        return null
     }
 
     private fun path(expr: PathExprNode): IrValue? = when (val binding = model.bindingOf(expr)) {
@@ -173,8 +181,13 @@ private class ScalarLowering(
 
     private fun userCall(target: CallTarget.UserFunction, expr: CallExprNode): IrTemp? {
         val callee = model.functionOf(target.symbol.node)
-        // 对于每一个arg都进行一下lower
-        val args = expr.args.map { lowerScalar(it) ?: throw IrUnsupported("cannot pass a unit value as an argument") }
+        // 对于每一个arg都进行一下lower；若某个实参发散了（如 f(return 1)），调用本身不存在
+        val args = mutableListOf<IrValue>()
+        for (arg in expr.args) {
+            val value = lowerScalar(arg)
+            if (builder.current.terminator != null) return null
+            args += value ?: throw IrUnsupported("cannot pass a unit value as an argument")
+        }
         return builder.call(IrGlobalRef(callee.mangledName), args, target.signature.returnType)
     }
 
@@ -203,10 +216,11 @@ private class ScalarLowering(
     }
 
     private fun printf(format: String, arg: ExprNode) {
-        val value = lowerScalar(arg) ?: throw IrUnsupported("cannot print a unit value")
+        val value = lowerScalar(arg)
+        if (builder.current.terminator != null) return // 实参发散，调用永远执行不到
         builder.call(
             IrGlobalRef(RuntimeNames.PRINTF),
-            listOf(IrGlobalRef(format, PTR), value),
+            listOf(IrGlobalRef(format, PTR), value ?: throw IrUnsupported("cannot print a unit value")),
             I32Type,
             listOf("i32 (ptr, ...)"),
         )
