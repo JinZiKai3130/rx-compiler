@@ -613,7 +613,13 @@ body 补 `unreachable`；`while` 值为 `()`，返回 null。
 `LoopContext` 栈（`LoopInfo → continue/break 标签 + 结果槽`），`break`/`continue` 用
 `model.breakTargetOf/continueTargetOf` 从栈顶向内匹配。`while` 的 continue 跳 cond、无结果槽；
 `loop` 的 continue 跳 body、`break v` 先 store 进结果槽；body 落空则无条件跳回 body；
-没有任何 break 的 `loop` 是发散的（end 补 `unreachable`）。尚未实现：`&&/||`。
+没有任何 break 的 `loop` 是发散的（end 补 `unreachable`）。
+
+**当前进度（2026-12-06，Phase 2 之四，Phase 2 完成）：** `&&`/`||` 接通：短路即控制流。
+分支前先把短路答案 store 进 i1 结果槽（`&&`→false，`||`→true），再按操作符选边
+（`&&` 真走 rhs，`||` 假走 rhs），rhs 求值后覆盖槽；merge 至少有一条短路前驱，load 安全。
+`&&`/`||` 是普通 bool 表达式（cond 只是常见位置），cond 位置时 merge 的 load 直接喂 `condBr`。
+不能用 `and i1`/`select`：它们会急切求值两侧，破坏短路副作用。
 
 注意：不用 `phi`；`if`/`loop` 的结果统一用 alloca 结果槽。
 

@@ -276,13 +276,35 @@ private class ScalarLowering(
         }
     }
 
-    private fun binary(expr: BinaryExprNode): IrValue {
-        if (expr.op == BinOp.AND || expr.op == BinOp.OR) {
-            throw IrUnsupported("short-circuit &&/|| is not implemented yet")
-        }
+    private fun binary(expr: BinaryExprNode): IrValue? {
+        if (expr.op == BinOp.AND || expr.op == BinOp.OR) return logical(expr)
         val left = lowerScalar(expr.left) ?: throw IrUnsupported("unit operand in binary expression")
         val right = lowerScalar(expr.right) ?: throw IrUnsupported("unit operand in binary expression")
         return binaryOp(expr.op, model.typeOf(expr.left), left, right)
+    }
+
+    /** `&&`/`||`：短路 = 控制流。分支前先 store 短路答案，右侧求值完再覆盖。 */
+    private fun logical(expr: BinaryExprNode): IrValue? {
+        val isAnd = expr.op == BinOp.AND
+        val left = lowerScalar(expr.left) ?: throw IrUnsupported("unit operand in '&&'/'||'")
+        if (builder.current.terminator != null) return null // 左侧发散，整个表达式不存在
+
+        val slot = builder.alloca(BoolType, 1)
+        builder.store(BoolType, IrBoolConst(!isAnd), slot) // && 的短路答案是 false，|| 是 true
+        val rhsBlock = builder.createBlock("logic.rhs")
+        val mergeBlock = builder.createBlock("logic.merge")
+        if (isAnd) builder.condBr(left, rhsBlock.label, mergeBlock.label) // 如果说左侧对，就要算rhs，否则就直接跳转mergeBlock（短路）
+        else builder.condBr(left, mergeBlock.label, rhsBlock.label)
+
+        builder.switchTo(rhsBlock)
+        val right = lowerScalar(expr.right) ?: throw IrUnsupported("unit operand in '&&'/'||'")
+        if (builder.current.terminator == null) {
+            builder.store(BoolType, right, slot)
+            builder.br(mergeBlock.label)
+        }
+
+        builder.switchTo(mergeBlock) // 短路边始终存在，merge 一定可达
+        return builder.load(BoolType, slot)
     }
 
     /** 二元运算指令发射；普通二元表达式与复合赋值共用。 */
