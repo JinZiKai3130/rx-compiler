@@ -1,7 +1,7 @@
 # Rx 编译器 IR 生成设计（`--stage ir`）
 
 > 状态：设计完成；Phase 0 核心已实现并通过 LLVM 22 `llvm-as` 验证（2026-12-04），
-> Phase 1a 标量 lowering、Phase 1b 形参与用户函数调用已通过 `llvm-as`（2026-12-05）；
+> Phase 1a 标量 lowering、Phase 1b 形参/用户函数调用/`get_i32` 已通过 `llvm-as`（2026-12-06）；
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -536,7 +536,12 @@ entry 里逐个 `store` 进 alloca 槽，此后参数与 `let` 变量走同一�
 `CallTarget.UserFunction` 通过 `model.functionOf(symbol.node).mangledName` 取符号，
 实参从左到右 lower 后发 `call`；Unit 返回值的调用无结果。方法（`self`）仍报未实现。
 验证：含前向引用（`main` 在 callee 前）、void 调用、bool 形参、递归自引用的 `.ll`
-均通过 `llvm-as`。尚未实现：`get_i32`、`return`、赋值、`as`。
+均通过 `llvm-as`。
+
+**当前进度（2026-12-06，Phase 1b 之二）：** `get_i32` 接通：`declare i32 @scanf(ptr, ...)`；
+lowering 为每个调用开一个 entry 临时槽，先 `store 0`（对应参考实现 `let mut value = 0`，
+EOF 时返回 0），再 `call @scanf(ptr @rx$fmt$int, ptr %slot)`，最后 `load` 出值作为表达式结果。
+尚未实现：`return`、赋值、`as`。
 
 工作：
 

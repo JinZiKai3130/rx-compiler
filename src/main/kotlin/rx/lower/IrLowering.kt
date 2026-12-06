@@ -22,6 +22,13 @@ class IrLowering(private val model: SemanticModel) {
             isDefinition = false,
             vararg = true,
         )
+        module.declarations += IrFunction(
+            RuntimeNames.SCANF,
+            I32Type,
+            listOf(IrParam("", PTR)),
+            isDefinition = false,
+            vararg = true,
+        )
 
         for (info in model.functions) module.definitions += ScalarLowering(model, info).lower()
         module.definitions += mainWrapper()
@@ -179,6 +186,18 @@ private class ScalarLowering(
         "println_i32" -> {
             printf(FMT_INTLN, expr.args[0])
             null
+        }
+        "get_i32" -> {
+            // scanf 通过指针写入，先准备槽；store 0 对应参考实现的 `let mut value = 0`
+            val slot = builder.alloca(I32Type, 4)
+            builder.store(I32Type, IrIntConst(0), slot)
+            builder.call(
+                IrGlobalRef(RuntimeNames.SCANF),
+                listOf(IrGlobalRef(FMT_INT, PTR), slot),
+                I32Type,
+                listOf("i32 (ptr, ...)"),
+            )
+            builder.load(I32Type, slot)
         }
         else -> throw IrUnsupported("builtin '$name' is not implemented yet")
     }
