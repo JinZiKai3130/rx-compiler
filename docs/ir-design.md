@@ -600,6 +600,12 @@ Phase 1b 全部完成；下一步：`&&/||`、控制流（Phase 2）。
 验收用例：`boolean-and-short-circuit`、`loops-and-jumps`、`blocks-if-and-never`、
 `loop-state-merges`、`runtime-value-merges`、`compound-assignment`。
 
+**当前进度（2026-12-06，Phase 2 之一）：** `if` 接通：结果槽 + `condBr` + `merge`，
+不用 phi；无 else 时 false 边直达 merge、无结果槽；`else if` 递归 lowering；
+分支已终结则不补 `br`；两分支都发散时给 merge 补 `unreachable`。
+`IrBuilder` 新增 `createBlock/switchTo/br/condBr/unreachable`；函数体与块表达式共用 `block()`。
+尚未实现：`while`、`loop`/`break`/`continue`、`&&/||`。
+
 注意：不用 `phi`；`if`/`loop` 的结果统一用 alloca 结果槽。
 
 ### Phase 3：地址、引用、结构体、字段、方法

@@ -74,13 +74,7 @@ private class ScalarLowering(
             builder.store(param.type, IrParamRef("p$i", param.type), slots.getValue(param))
         }
 
-        val body = info.node.body
-        for (stmt in body.statements) { // 检测当前块是否出现了break这些东西，导致后面不可达
-            // 不可达的部分直接丢掉，不需要lower
-            if (builder.current.terminator != null) break
-            lowerStmt(stmt)
-        }
-        val tail = body.tail?.let { lowerScalar(it) }
+        val tail = block(info.node.body)
         if (builder.current.terminator == null) {
             if (signature.returnType == UnitType) builder.ret() else builder.ret(tail!!)
         }
@@ -99,6 +93,57 @@ private class ScalarLowering(
         }
     }
 
+    /** 块表达式：逐条 lower 语句直到块被终结，再 lower 尾表达式作为块的值。 */
+    private fun block(expr: BlockExprNode): IrValue? {
+        for (stmt in expr.statements) {
+            if (builder.current.terminator != null) break // 不可达部分直接丢掉
+            lowerStmt(stmt)
+        }
+        return if (builder.current.terminator != null) null else expr.tail?.let { lowerScalar(it) }
+    }
+
+    /** `if`：条件分叉 + 分支值写结果槽 + merge 处 load；不用 phi。 */
+    private fun lowerIf(expr: IfExprNode): IrValue? {
+        val cond = lowerScalar(expr.condition) ?: throw IrUnsupported("unit if condition")
+        if (builder.current.terminator != null) return null // 条件发散，整个 if 不存在
+
+        val type = model.typeOf(expr)
+        val slot = if (type == UnitType || type == NeverType) null else builder.alloca(type, alignOf(type))
+        val thenBlock = builder.createBlock("then")
+        val elseBlock = expr.elseBranch?.let { builder.createBlock("else") }
+        val mergeBlock = builder.createBlock("merge")
+        builder.condBr(cond, thenBlock.label, elseBlock?.label ?: mergeBlock.label)
+
+        var reachesMerge = false
+        builder.switchTo(thenBlock)
+        val thenValue = block(expr.thenblock)
+        if (builder.current.terminator == null) {
+            if (slot != null) builder.store(type, thenValue!!, slot)
+            builder.br(mergeBlock.label)
+            reachesMerge = true
+        }
+
+        val elseBranch = expr.elseBranch
+        if (elseBranch != null) {
+            builder.switchTo(elseBlock!!)
+            val elseValue = if (elseBranch is BlockExprNode) block(elseBranch) else lowerScalar(elseBranch)
+            if (builder.current.terminator == null) {
+                if (slot != null) builder.store(type, elseValue!!, slot)
+                builder.br(mergeBlock.label)
+                reachesMerge = true
+            }
+        } else {
+            reachesMerge = true // 没有 else 时 false 边直达 merge
+        }
+
+        builder.switchTo(mergeBlock)
+        if (!reachesMerge) {
+            builder.unreachable() // 两个分支都发散：merge 无前驱，补上终结指令
+            return null
+        }
+        return slot?.let { builder.load(type, it) }
+    }
+
     private fun lowerScalar(expr: ExprNode): IrValue? = when (expr) {
         is IntLitNode -> IrIntConst(expr.value.toInt())
         is BoolLitNode -> IrBoolConst(expr.value)
@@ -108,6 +153,8 @@ private class ScalarLowering(
         is BinaryExprNode -> binary(expr)
         is CastExprNode -> cast(expr)
         is CallExprNode -> call(expr)
+        is IfExprNode -> lowerIf(expr)
+        is BlockExprNode -> block(expr)
         is AssignExprNode -> assign(expr)
         is ReturnExprNode -> ret(expr)
         else -> throw IrUnsupported("expression ${expr::class.simpleName} is not implemented yet")

@@ -115,11 +115,31 @@ class IrBuilder(private val function: IrFunction) {
         return result
     }
 
-    fun newBlock(hint: String): IrBlock {
+
+    /** 只创建并追加块，不切换当前块（if 要先占好分支/汇合块，再分别填内容）。 */
+    fun createBlock(hint: String): IrBlock {
         val block = IrBlock("$hint${blockCount++}")
         function.blocks += block
-        current = block
         return block
+    }
+
+    fun switchTo(block: IrBlock) {
+        current = block
+    }
+
+    fun br(target: String) {
+        check(current.terminator == null) { "terminator after terminator in ${current.label}" }
+        current.terminator = IrBr(target)
+    }
+
+    fun condBr(cond: IrValue, ifTrue: String, ifFalse: String) {
+        check(current.terminator == null) { "terminator after terminator in ${current.label}" }
+        current.terminator = IrCondBr(cond, ifTrue, ifFalse)
+    }
+
+    fun unreachable() {
+        check(current.terminator == null) { "terminator after terminator in ${current.label}" }
+        current.terminator = IrUnreachable
     }
 
     fun emit(instr: IrInstr) {
