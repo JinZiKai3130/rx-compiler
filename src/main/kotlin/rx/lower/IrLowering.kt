@@ -232,6 +232,7 @@ private class ScalarLowering(
         is UnitLitNode -> null
         is PathExprNode -> path(expr)
         is UnaryExprNode -> unary(expr)
+        is ReferenceExprNode -> reference(expr)
         is BinaryExprNode -> binary(expr)
         is CastExprNode -> cast(expr)
         is CallExprNode -> call(expr)
@@ -265,22 +266,44 @@ private class ScalarLowering(
         else -> throw IrUnsupported("path ${binding::class.simpleName} is not implemented yet")
     }
 
-    private fun unary(expr: UnaryExprNode): IrValue {
-        val value = lowerScalar(expr.operand) ?: throw IrUnsupported("unit operand in unary expression")
+    private fun unary(expr: UnaryExprNode): IrValue? {
+        // `*p` 当右值用：先用 place 算出它指向的地址，再 load 出被指的值。
+        // 如果同一个 `*p` 出现在赋值左边，就不会走这里，而是 assign 直接拿地址。
+        if (expr.op == UnOp.DEREF) {
+            val address = lowerPlace(expr)
+            if (builder.current.terminator != null) return null // 地址里的临时值发散
+            return builder.load(model.typeOf(expr), address!!)
+        }
+        val value = lowerScalar(expr.operand)
+        if (builder.current.terminator != null) return null // 操作数发散（如 `-(return 1)`）
+        if (value == null) throw IrUnsupported("unit operand in unary expression")
         val type = model.typeOf(expr.operand)
+        // `-&x` / `!&x`：语义会记一条 DEREF_REF 调整，IR 还没实现“应用 adjustment”。
+        if (type is RefType) throw IrUnsupported("operators on references are not implemented yet")
         return when (expr.op) {
             UnOp.NEG -> builder.binary("sub", type, IrIntConst(0), value)
             UnOp.NOT -> if (type == BoolType) builder.binary("xor", type, value, IrBoolConst(true))
             else builder.binary("xor", type, value, IrIntConst(-1))
-            UnOp.DEREF -> throw IrUnsupported("deref is not implemented yet")
+            UnOp.DEREF -> error("handled above")
         }
     }
 
     private fun binary(expr: BinaryExprNode): IrValue? {
         if (expr.op == BinOp.AND || expr.op == BinOp.OR) return logical(expr)
-        val left = lowerScalar(expr.left) ?: throw IrUnsupported("unit operand in binary expression")
-        val right = lowerScalar(expr.right) ?: throw IrUnsupported("unit operand in binary expression")
-        return binaryOp(expr.op, model.typeOf(expr.left), left, right)
+        val left = lowerScalar(expr.left)
+        if (builder.current.terminator != null) return null // 左侧发散
+        val right = lowerScalar(expr.right)
+        if (builder.current.terminator != null) return null // 右侧发散
+        val type = model.typeOf(expr.left)
+        // 引用参与的运算符（如 `&a + &b`、`p == q`）需要先按语义的 adjustment 解引用，
+        // 这一步还没做；现在明确拒绝，避免悄悄按地址运算。
+        if (type is RefType) throw IrUnsupported("operators on references are not implemented yet")
+        return binaryOp(
+            expr.op,
+            type,
+            left ?: throw IrUnsupported("unit operand in binary expression"),
+            right ?: throw IrUnsupported("unit operand in binary expression"),
+        )
     }
 
     /** `&&`/`||`：短路 = 控制流。分支前先 store 短路答案，右侧求值完再覆盖。 */
@@ -348,26 +371,70 @@ private class ScalarLowering(
             val value = lowerScalar(expr.value)
             if (builder.current.terminator != null) return null
             if (type == UnitType || type == NeverType) return null // 没有槽可写
-            builder.store(type, value ?: throw IrUnsupported("cannot store a unit value"), place(expr.target))
+            val address = lowerPlace(expr.target) ?: return null
+            builder.store(type, value ?: throw IrUnsupported("cannot store a unit value"), address)
             return null
         }
-        // 复合赋值：先取 place 和旧值，再算右边
-        val slot = place(expr.target)
-        val current = builder.load(type, slot)
+        // 复合赋值：先取 place 和旧值，再算右边；目标地址只算一次
+        val address = lowerPlace(expr.target) ?: return null
+        val current = builder.load(type, address)
         val rhs = lowerScalar(expr.value)
         if (builder.current.terminator != null) return null
         val result = binaryOp(binOpOf(expr.op), type, current, rhs ?: throw IrUnsupported("unit value in compound assignment"))
-        builder.store(type, result, slot)
+        builder.store(type, result, address)
         return null
     }
 
-    /** 标量 place 的地址：目前只有局部变量（含参数）。 */
-    private fun place(expr: ExprNode): IrTemp = when (expr) {
-        is PathExprNode -> when (val binding = model.bindingOf(expr)) {
-            is PathBinding.LocalValue -> slots.getValue(binding.symbol)
-            else -> throw IrUnsupported("place ${binding::class.simpleName} is not implemented yet")
+    /** `&e` / `&mut e`：值就是一个地址；可变性在语义阶段检查，IR 里两者完全一样。 */
+    private fun reference(expr: ReferenceExprNode): IrValue? = lowerPlace(expr.operand)
+
+    /**
+     * place（左值）→ 地址。语义阶段已经把 place 算成「root + projections」：
+     *   root.Local        → 变量自己的 alloca 槽就是地址；
+     *   root.Temporary    → 值表达式没有现成存储，先物化到临时槽；
+     *   DerefRef/DerefBox → 当前地址里存着下一个地址，load 出来继续走。
+     * 我们只是照着这条路翻译，不需要再解析名字。
+     */
+    private fun lowerPlace(expr: ExprNode): IrValue? {
+        val place = model.placeOf(expr)
+            ?: throw IrUnsupported("place ${expr::class.simpleName} has no PlaceInfo")
+        var type: Type
+        var address: IrValue
+        when (val root = place.root) {
+            is PlaceRoot.Local -> {
+                type = root.symbol.type
+                address = slots.getValue(root.symbol)
+            }
+            is PlaceRoot.Temporary -> {
+                type = model.typeOf(root.expr)
+                address = materialize(root.expr) ?: return null
+            }
         }
-        else -> throw IrUnsupported("place ${expr::class.simpleName} is not implemented yet")
+        for (projection in place.projections) {
+            when (projection) {
+                is Projection.DerefRef -> { // p 的槽里存着被指对象的地址
+                    address = builder.load(type, address) // 一步步按照projection取出来
+                    type = (type as RefType).inner
+                }
+                is Projection.DerefBox -> { // Box 在 IR 里也是 ptr，解一层同理
+                    address = builder.load(type, address)
+                    type = (type as BoxType).element
+                }
+                else -> throw IrUnsupported("projection ${projection::class.simpleName} is not implemented yet")
+            }
+        }
+        return address
+    }
+
+    /** 把值表达式求值一次写进临时槽，返回槽地址（`&mut 3`、`*f()` 这类写法需要）。 */
+    private fun materialize(expr: ExprNode): IrValue? {
+        val value = lowerScalar(expr) // 只求值一次
+        if (builder.current.terminator != null) return null
+        if (value == null) throw IrUnsupported("unit value has no address")
+        val type = model.typeOf(expr)
+        val slot = builder.alloca(type, alignOf(type))
+        builder.store(type, value, slot)
+        return slot
     }
 
     private fun binOpOf(op: AssignOp): BinOp = when (op) {
@@ -437,6 +504,7 @@ private class ScalarLowering(
         )
     }
 
-    private fun isScalar(type: Type) = type is IntegerType || type == BoolType
-    private fun alignOf(type: Type) = if (type == BoolType) 1 else 4
+    // 引用在 IR 里就是一个 ptr（RV32 上 4 字节），和 i32 一样属于「一个机器字」的标量。
+    private fun isScalar(type: Type) = type is IntegerType || type == BoolType || type is RefType
+    private fun alignOf(type: Type) = if (type == BoolType) 1 else 4 // ptr 的 align 也是 4
 }

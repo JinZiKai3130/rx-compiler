@@ -2,6 +2,7 @@
 
 > 状态：设计完成；Phase 0 核心已实现并通过 LLVM 22 `llvm-as` 验证（2026-12-04），
 > Phase 1a 标量 lowering、Phase 1b（形参/用户函数调用/`get_i32`/`return`/赋值/`as`）已通过 `llvm-as`（2026-12-06）；
+> Phase 2（`if`/`while`/`loop`/`break`/`continue`/`&&`/`||`）与 Phase 3 之一（`place`/`&`/`*`）已通过 `llvm-as`（2026-12-07）；
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -653,6 +654,14 @@ body 补 `unreachable`；`while` 值为 `()`，返回 null。
   - 聚合参数：LLVM 参数本身就是指向副本的 `ptr`，直接当存储；
   - `&self` 是标量 `ptr`；按值 `self` 是聚合；
 - `lowerPlace(self)` 对 `&self` 返回“引用变量槽的地址”，`addrOf(self)` 再 load 出对象地址。
+
+**当前进度（2026-12-07，Phase 3 之一）：** `place` / 引用接通。`lowerPlace` 直接消费语义的
+`PlaceInfo`：`Local` 取 alloca 槽；`Temporary` 求值一次写临时槽（`&mut 3`、`*f()` 的物化）；
+`DerefRef` / `DerefBox` 都是 `load ptr`。`&e` / `&mut e` 就是 `lowerPlace(operand)`，IR 里两者
+没有区别；`*p` 当左值时用地址、当右值时再 `load` 一层。`RefType` 归入标量（`alloca ptr`，
+align 4），因此引用可以做局部变量、形参和返回值；赋值目标改走 `lowerPlace`，`*p = v` 与
+`*p += v` 自动可用。引用参与的运算符（`&a + &b`、`p == q`）需要“应用 adjustment”，
+目前明确抛 `IrUnsupported`（退出码 3），留到 Phase 4。
 
 ### Phase 4：聚合 ABI、数组、引用调整
 
