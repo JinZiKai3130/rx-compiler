@@ -13,6 +13,7 @@ class IrLowering(private val model: SemanticModel) {
 
     fun lower(): IrModule {
         val module = IrModule()
+        module.typeDefs += structTypeDefs()
         module.globals += IrGlobalString(FMT_INT, RuntimeNames.PRINT_I32_FORMAT)
         module.globals += IrGlobalString(FMT_INTLN, RuntimeNames.PRINTLN_I32_FORMAT)
         module.declarations += IrFunction(
@@ -33,6 +34,34 @@ class IrLowering(private val model: SemanticModel) {
         for (info in model.functions) module.definitions += ScalarLowering(model, info).lower()
         module.definitions += mainWrapper()
         return module
+    }
+
+    /**
+     * 结构体 → LLVM 命名类型。只输出字段都能直接打印的结构体：
+     * `Vec` 的命名类型还没定义（Phase 5），含 Vec 字段的结构体先跳过。
+     * 依赖别的结构体时等被依赖者先输出（每轮至少能多输出一个）。
+     */
+    private fun structTypeDefs(): List<IrTypeDef> {
+        val defs = mutableListOf<IrTypeDef>()
+        var changed = true
+        while (changed) {
+            changed = false
+            for (info in model.structs) {
+                if (defs.any { it.name == info.symbol.name }) continue
+                val layout = info.layout ?: continue
+                if (!layout.fields.all { printable(it.type, defs) }) continue
+                defs += IrTypeDef(info.symbol.name, layout.fields.map { it.type })
+                changed = true
+            }
+        }
+        return defs
+    }
+
+    private fun printable(type: Type, defs: List<IrTypeDef>): Boolean = when (type) {
+        is IntegerType, BoolType, is RefType, is BoxType -> true
+        is ArrayType -> printable(type.element, defs)
+        is StructType -> defs.any { it.name == type.name }
+        else -> false
     }
 
     private fun mainWrapper(): IrFunction {
@@ -72,12 +101,17 @@ private class ScalarLowering(
         if (signature.selfParam != null) {
             throw IrUnsupported("function '${info.node.name}': methods are not implemented yet")
         }
+        if (signature.returnType is StructType) {
+            throw IrUnsupported("function '${info.node.name}': returning a struct by value is not implemented yet")
+        }
         for (param in info.params) {
             if (param.type == UnitType) throw IrUnsupported("parameter '${param.name}': unit parameters are not implemented yet")
+            // 按值传结构体需要调用方复制 + ptr 传参（Phase 4），先拒绝。
+            if (param.type is StructType) throw IrUnsupported("parameter '${param.name}': by-value struct parameters are not implemented yet")
         }
         for (local in info.locals) { // 先把所有局部变量拿出来，进行alloca
             if (local.type == UnitType || local.type == NeverType) continue
-            if (!isScalar(local.type)) throw IrUnsupported("local '${local.name}': type ${local.type} is not supported yet")
+            if (!isStorable(local.type)) throw IrUnsupported("local '${local.name}': type ${local.type} is not supported yet")
             slots[local] = builder.alloca(local.type, alignOf(local.type))
         }
         // 形参从 SSA 值搬进栈槽；此后它和 let 变量完全一样，只走 load/store
@@ -97,7 +131,7 @@ private class ScalarLowering(
             is LetNode -> {
                 val symbol = model.localOf(stmt)
                 val value = lowerScalar(stmt.initializer)
-                if (value != null) builder.store(symbol.type, value, slots.getValue(symbol))
+                if (value != null) writeValue(symbol.type, value, slots.getValue(symbol))
             }
             is ExprStmtNode -> lowerScalar(stmt.expr)
             else -> throw IrUnsupported("statement ${stmt::class.simpleName} is not implemented yet")
@@ -129,7 +163,7 @@ private class ScalarLowering(
         builder.switchTo(thenBlock)
         val thenValue = block(expr.thenblock)
         if (builder.current.terminator == null) {
-            if (slot != null) builder.store(type, thenValue!!, slot)
+            if (slot != null) writeValue(type, thenValue!!, slot)
             builder.br(mergeBlock.label)
             reachesMerge = true
         }
@@ -139,7 +173,7 @@ private class ScalarLowering(
             builder.switchTo(elseBlock!!)
             val elseValue = if (elseBranch is BlockExprNode) block(elseBranch) else lowerScalar(elseBranch)
             if (builder.current.terminator == null) {
-                if (slot != null) builder.store(type, elseValue!!, slot)
+                if (slot != null) writeValue(type, elseValue!!, slot)
                 builder.br(mergeBlock.label)
                 reachesMerge = true
             }
@@ -152,7 +186,7 @@ private class ScalarLowering(
             builder.unreachable() // 两个分支都发散：merge 无前驱，补上终结指令
             return null
         }
-        return slot?.let { builder.load(type, it) }
+        return slot?.let { readValue(type, it) }
     }
 
     /** `while` 恒为 `()`：cond / body / end 三块，body 末尾跳回 cond（回边）。 */
@@ -205,7 +239,7 @@ private class ScalarLowering(
             builder.unreachable()
             return null
         }
-        return slot?.let { builder.load(type, it) }
+        return slot?.let { readValue(type, it) }
     }
 
     private fun lowerBreak(expr: BreakExprNode): IrValue? {
@@ -214,7 +248,7 @@ private class ScalarLowering(
         if (builder.current.terminator != null) return null
 
         // 将break的值直接存进slot
-        if (value != null) builder.store(ctx.info.resultType!!, value, ctx.slot!!)
+        if (value != null) writeValue(ctx.info.resultType!!, value, ctx.slot!!)
         builder.br(ctx.breakTarget)
         ctx.broken = true
         return null
@@ -231,6 +265,8 @@ private class ScalarLowering(
         is BoolLitNode -> IrBoolConst(expr.value)
         is UnitLitNode -> null
         is PathExprNode -> path(expr)
+        is FieldExprNode -> field(expr)
+        is StructLitNode -> structLit(expr)
         is UnaryExprNode -> unary(expr)
         is ReferenceExprNode -> reference(expr)
         is BinaryExprNode -> binary(expr)
@@ -257,7 +293,7 @@ private class ScalarLowering(
     private fun path(expr: PathExprNode): IrValue? = when (val binding = model.bindingOf(expr)) {
         is PathBinding.LocalValue -> {
             val type = binding.symbol.type
-            if (type == UnitType) null else builder.load(type, slots.getValue(binding.symbol))
+            if (type == UnitType) null else readValue(type, slots.getValue(binding.symbol))
         }
         is PathBinding.GlobalConstant -> when (val value = model.constValue(binding.symbol)) {
             is ConstValue.IntValue -> IrIntConst(value.value.toInt(), value.type)
@@ -266,13 +302,36 @@ private class ScalarLowering(
         else -> throw IrUnsupported("path ${binding::class.simpleName} is not implemented yet")
     }
 
+    /** `s.x`：字段是 place，先算地址；标量字段 load，结构体字段返回地址。 */
+    private fun field(expr: FieldExprNode): IrValue? {
+        val address = lowerPlace(expr) ?: return null
+        return readValue(model.typeOf(expr), address)
+    }
+
+    /** 结构体字面量：开一块 `%rx$S` 槽，按源码顺序求值、按声明顺序写字段，返回槽地址。 */
+    private fun structLit(expr: StructLitNode): IrValue? {
+        val symbol = model.structOf(expr)
+        val type = model.typeOf(expr) as StructType
+        val layout = model.layoutOf(symbol)
+        val index = model.structInfoOf(symbol).fieldIndex
+        val slot = builder.alloca(type, layout.align) // 开一个大小为align区域
+        for (field in expr.fields) {
+            val value = lowerScalar(field.value) ?: throw IrUnsupported("unit value in struct literal")
+            if (builder.current.terminator != null) return null
+            val i = index.getValue(field.name)
+            // 写每一个field当中的值，进行store
+            writeValue(layout.fields[i].type, value, builder.fieldPtr(type, slot, i, layout.fields[i].type))
+        }
+        return slot
+    }
+
     private fun unary(expr: UnaryExprNode): IrValue? {
         // `*p` 当右值用：先用 place 算出它指向的地址，再 load 出被指的值。
         // 如果同一个 `*p` 出现在赋值左边，就不会走这里，而是 assign 直接拿地址。
         if (expr.op == UnOp.DEREF) {
             val address = lowerPlace(expr)
             if (builder.current.terminator != null) return null // 地址里的临时值发散
-            return builder.load(model.typeOf(expr), address!!)
+            return readValue(model.typeOf(expr), address!!)
         }
         val value = lowerScalar(expr.operand)
         if (builder.current.terminator != null) return null // 操作数发散（如 `-(return 1)`）
@@ -372,7 +431,7 @@ private class ScalarLowering(
             if (builder.current.terminator != null) return null
             if (type == UnitType || type == NeverType) return null // 没有槽可写
             val address = lowerPlace(expr.target) ?: return null
-            builder.store(type, value ?: throw IrUnsupported("cannot store a unit value"), address)
+            writeValue(type, value ?: throw IrUnsupported("cannot store a unit value"), address)
             return null
         }
         // 复合赋值：先取 place 和旧值，再算右边；目标地址只算一次
@@ -420,6 +479,12 @@ private class ScalarLowering(
                     address = builder.load(type, address)
                     type = (type as BoxType).element
                 }
+                is Projection.Field -> { // 结构体字段：gep 到字段的地址
+                    val struct = type as StructType
+                    val fieldType = model.layoutOf(projection.owner).fields[projection.index].type
+                    address = builder.fieldPtr(struct, address, projection.index, fieldType)
+                    type = fieldType
+                }
                 else -> throw IrUnsupported("projection ${projection::class.simpleName} is not implemented yet")
             }
         }
@@ -433,8 +498,27 @@ private class ScalarLowering(
         if (value == null) throw IrUnsupported("unit value has no address")
         val type = model.typeOf(expr)
         val slot = builder.alloca(type, alignOf(type))
-        builder.store(type, value, slot)
+        writeValue(type, value, slot)
         return slot
+    }
+
+    /**
+     * 读取一个存储位置的值。标量直接 load；聚合（结构体）在 IR 里用
+     * 「指向存储的指针」表示，所以原样返回地址，不复制。
+     */
+    private fun readValue(type: Type, address: IrValue): IrValue =
+        if (type is StructType) address else builder.load(type, address)
+
+    /**
+     * 写入一个存储位置。标量直接 store；聚合先从源地址 load 出整个值，
+     * 再 store 到目标（按位复制，等价于 C 的结构体赋值）。
+     */
+    private fun writeValue(type: Type, value: IrValue, address: IrValue) {
+        if (type is StructType) {
+            builder.store(type, builder.load(type, value), address)
+        } else {
+            builder.store(type, value, address)
+        }
     }
 
     private fun binOpOf(op: AssignOp): BinOp = when (op) {
@@ -506,5 +590,13 @@ private class ScalarLowering(
 
     // 引用在 IR 里就是一个 ptr（RV32 上 4 字节），和 i32 一样属于「一个机器字」的标量。
     private fun isScalar(type: Type) = type is IntegerType || type == BoolType || type is RefType
-    private fun alignOf(type: Type) = if (type == BoolType) 1 else 4 // ptr 的 align 也是 4
+
+    // 能开槽的类型：标量 + 结构体（结构体是 aggregate，住在一块存储里）。
+    private fun isStorable(type: Type) = isScalar(type) || type is StructType
+
+    private fun alignOf(type: Type): Int = when (type) {
+        BoolType -> 1
+        is StructType -> model.structs.first { it.symbol.name == type.name }.layout!!.align
+        else -> 4 // ptr 的 align 也是 4
+    }
 }

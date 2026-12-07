@@ -60,8 +60,12 @@ class IrFunction(
 
 data class IrGlobalString(val name: String, val value: String)
 
+/** 命名结构体类型：`%rx$S = type { i32, i1 }`；[fields] 顺序 = 声明顺序。 */
+data class IrTypeDef(val name: String, val fields: List<Type>)
+
 /** 整个 .ll 文件。 */
 class IrModule {
+    val typeDefs = mutableListOf<IrTypeDef>()
     val globals = mutableListOf<IrGlobalString>()
     val declarations = mutableListOf<IrFunction>()
     val definitions = mutableListOf<IrFunction>()
@@ -94,6 +98,18 @@ class IrBuilder(private val function: IrFunction) {
 
     fun store(type: Type, value: IrValue, ptr: IrValue) {
         emit(IrInstr("store", type = type, operands = listOf(value, ptr)))
+    }
+
+    /** 结构体字段地址：`getelementptr inbounds %rx$S, ptr %base, i32 0, i32 index`。 */
+    fun fieldPtr(struct: StructType, base: IrValue, index: Int, fieldType: Type): IrTemp {
+        val result = temp(RefType(false, fieldType))
+        emit(
+            IrInstr(
+                "gep", result = result, type = struct, operands = listOf(base),
+                attrs = listOf("i32 0", "i32 $index"),
+            )
+        )
+        return result
     }
 
     fun binary(op: String, type: Type, left: IrValue, right: IrValue, attrs: List<String> = emptyList()): IrTemp {
@@ -182,6 +198,8 @@ class IrPrinter {
         appendLine("target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\"")
         appendLine("target triple = \"riscv32-unknown-none-elf\"")
         appendLine()
+        for (t in module.typeDefs) appendLine("%rx\$${t.name} = type { ${t.fields.joinToString(", ") { llvmType(it) }} }")
+        if (module.typeDefs.isNotEmpty()) appendLine()
         for (g in module.globals) appendLine(global(g))
         if (module.globals.isNotEmpty()) appendLine()
         for (fn in module.declarations) appendLine(declare(fn))
@@ -226,6 +244,7 @@ class IrPrinter {
             "load" -> "  ${result}load $type, ${operand(i.operands[0])}"
             "store" -> "  store $type ${bare(i.operands[0])}, ${operand(i.operands[1])}"
             "zext" -> "  ${result}zext $type ${bare(i.operands[0])} to ${i.attrs[0]}"
+            "gep" -> "  ${result}getelementptr inbounds $type, ${operand(i.operands[0])}, ${i.attrs.joinToString(", ")}"
             "call" -> call(i)
             else -> "  $result${i.op}${attrs(i)} ${type?.let { "$it " } ?: ""}" +
                 i.operands.joinToString(", ") { bare(it) }

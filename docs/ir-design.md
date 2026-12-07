@@ -2,7 +2,8 @@
 
 > 状态：设计完成；Phase 0 核心已实现并通过 LLVM 22 `llvm-as` 验证（2026-12-04），
 > Phase 1a 标量 lowering、Phase 1b（形参/用户函数调用/`get_i32`/`return`/赋值/`as`）已通过 `llvm-as`（2026-12-06）；
-> Phase 2（`if`/`while`/`loop`/`break`/`continue`/`&&`/`||`）与 Phase 3 之一（`place`/`&`/`*`）已通过 `llvm-as`（2026-12-07）；
+> Phase 2（`if`/`while`/`loop`/`break`/`continue`/`&&`/`||`）与 Phase 3 之一（`place`/`&`/`*`）、
+> 之二（struct 类型/字面量/字段）已通过 `llvm-as`（2026-12-07）；
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -662,6 +663,15 @@ body 补 `unreachable`；`while` 值为 `()`，返回 null。
 align 4），因此引用可以做局部变量、形参和返回值；赋值目标改走 `lowerPlace`，`*p = v` 与
 `*p += v` 自动可用。引用参与的运算符（`&a + &b`、`p == q`）需要“应用 adjustment”，
 目前明确抛 `IrUnsupported`（退出码 3），留到 Phase 4。
+
+**当前进度（2026-12-07，Phase 3 之二）：** struct 接通。模块开头按语义布局输出
+`%rx$S = type { ... }`（字段顺序 = 声明顺序；含 Vec 字段的结构体暂不输出）；本地 struct 是
+一块 `alloca %rx$S`，字段用 `getelementptr inbounds %rx$S, ptr %base, i32 0, i32 index` 取址，
+不手写字节偏移。聚合值在 IR 里统一用“指向存储的 ptr”表示：`readValue` 对标量 `load`、对
+struct 原样返回地址；`writeValue` 对标量 `store`、对 struct 先 `load` 整个值再 `store`（按位
+复制）。`S { ... }` 按源码顺序求值、按声明顺序写字段，返回槽地址；`s.x`、`s.x = v`、`*p += v`、
+`if`/`loop` 产生 struct、struct 之间赋值都可用。按值传递 / 返回 struct 需要调用方复制和
+`sret`，属于 Phase 4，目前明确抛 `IrUnsupported`（退出码 3）。
 
 ### Phase 4：聚合 ABI、数组、引用调整
 
