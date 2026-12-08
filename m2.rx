@@ -1,0 +1,13 @@
+struct C { v: i32 }
+impl C {
+    fn get(&self) -> i32 { self.v }
+    fn inc(&mut self) { self.v += 1; }
+}
+fn main() {
+    let mut c = C { v: 1 };
+    let r = &mut c;
+    r.inc();
+    println_i32(r.get());
+    let s = &c;
+    println_i32(s.get());
+}

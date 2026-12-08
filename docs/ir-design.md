@@ -3,7 +3,7 @@
 > 状态：设计完成；Phase 0 核心已实现并通过 LLVM 22 `llvm-as` 验证（2026-12-04），
 > Phase 1a 标量 lowering、Phase 1b（形参/用户函数调用/`get_i32`/`return`/赋值/`as`）已通过 `llvm-as`（2026-12-06）；
 > Phase 2（`if`/`while`/`loop`/`break`/`continue`/`&&`/`||`）与 Phase 3 之一（`place`/`&`/`*`）、
-> 之二（struct 类型/字面量/字段）已通过 `llvm-as`（2026-12-07）；
+> 之二（struct 类型/字面量/字段）、之三（方法/UFCS）已通过 `llvm-as`（2026-12-07）；
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -672,6 +672,17 @@ struct 原样返回地址；`writeValue` 对标量 `store`、对 struct 先 `loa
 复制）。`S { ... }` 按源码顺序求值、按声明顺序写字段，返回槽地址；`s.x`、`s.x = v`、`*p += v`、
 `if`/`loop` 产生 struct、struct 之间赋值都可用。按值传递 / 返回 struct 需要调用方复制和
 `sret`，属于 Phase 4，目前明确抛 `IrUnsupported`（退出码 3）。
+
+**当前进度（2026-12-07，Phase 3 之三）：** 方法接通（`&self` / `&mut self`）。定义侧：
+`self` 是第 0 个参数，IR 参数表 = `selfLocal + params`（`p0` 是 self）；方法名用语义的
+`rx$S$f` mangled name；方法体里 `self.x` 的 `PlaceInfo` 是 `Local(self)+[DerefRef,Field]`，
+现有 `lowerPlace` 直接能翻。调用侧：`methodCall` 取 `MethodTarget.Inherent`，先求值 receiver
+（方法 receiver 在语义上一定是 place），再按 `adjustment.steps` 得到 self 实参：
+`DEREF_REF`/`DEREF_BOX` → `load ptr`；`BORROW_SHARED`/`BORROW_MUT` → 当前地址（零指令）；
+`REBORROW_MUT` / steps 为空 → 取指针值；然后求值显式实参、调 mangled name。UFCS
+`S::f(recv, ...)` 走 `CallTarget.AssociatedFunction` 的 `directCall`（语义已把 self 摊成第一个
+参数）；`Self::N` 走 `PathBinding.AssociatedValue` 读常量。按值 `self` 和返回 struct 仍是
+Phase 4，明确退出码 3。
 
 ### Phase 4：聚合 ABI、数组、引用调整
 

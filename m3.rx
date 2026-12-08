@@ -1,0 +1,10 @@
+struct C { v: i32 }
+impl C {
+    const K: i32 = 3;
+    fn get(&self) -> i32 { self.v + Self::K }
+}
+fn main() {
+    let c = C { v: 4 };
+    println_i32(c.get());
+    println_i32(C::K);
+}

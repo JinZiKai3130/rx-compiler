@@ -1,0 +1,15 @@
+struct Acc { sum: i32 }
+impl Acc {
+    fn add_many(&mut self, n: i32) {
+        let mut i = 1;
+        while i <= n {
+            self.sum += i;
+            i += 1;
+        }
+    }
+}
+fn main() {
+    let mut a = Acc { sum: 0 };
+    a.add_many(4);
+    println_i32(a.sum);
+}

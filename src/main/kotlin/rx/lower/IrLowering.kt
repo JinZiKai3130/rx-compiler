@@ -78,10 +78,13 @@ private class ScalarLowering(
     private val info: FunctionInfo,
 ) {
     private val signature = info.signature!!
+
+    // 方法的 self 是第 0 个参数（语义把它放在 locals 最前面）；关联函数没有 self。
+    private val allParams = listOfNotNull(info.selfLocal) + info.params
     private val fn = IrFunction(
         info.mangledName,
         signature.returnType.takeUnless { it == UnitType },
-        info.params.mapIndexed { i, param -> IrParam("p$i", param.type) },
+        allParams.mapIndexed { i, param -> IrParam("p$i", param.type) },
     )
     private val builder = IrBuilder(fn)
     private val slots = HashMap<LocalSymbol, IrTemp>()
@@ -98,8 +101,11 @@ private class ScalarLowering(
     }
 
     fun lower(): IrFunction {
-        if (signature.selfParam != null) {
-            throw IrUnsupported("function '${info.node.name}': methods are not implemented yet")
+        // 按值 self 需要“复制整个结构体再传”，是 Phase 4 的聚合 ABI；
+        // &self / &mut self 在 IR 里就是第 0 个 ptr 参数。
+        val selfParam = signature.selfParam
+        if (selfParam != null && !selfParam.byReference) {
+            throw IrUnsupported("function '${info.node.name}': by-value self is not implemented yet")
         }
         if (signature.returnType is StructType) {
             throw IrUnsupported("function '${info.node.name}': returning a struct by value is not implemented yet")
@@ -115,7 +121,7 @@ private class ScalarLowering(
             slots[local] = builder.alloca(local.type, alignOf(local.type))
         }
         // 形参从 SSA 值搬进栈槽；此后它和 let 变量完全一样，只走 load/store
-        info.params.forEachIndexed { i, param ->
+        allParams.forEachIndexed { i, param ->
             builder.store(param.type, IrParamRef("p$i", param.type), slots.getValue(param))
         }
 
@@ -267,6 +273,7 @@ private class ScalarLowering(
         is PathExprNode -> path(expr)
         is FieldExprNode -> field(expr)
         is StructLitNode -> structLit(expr)
+        is MethodCallExprNode -> methodCall(expr)
         is UnaryExprNode -> unary(expr)
         is ReferenceExprNode -> reference(expr)
         is BinaryExprNode -> binary(expr)
@@ -295,11 +302,18 @@ private class ScalarLowering(
             val type = binding.symbol.type
             if (type == UnitType) null else readValue(type, slots.getValue(binding.symbol))
         }
-        is PathBinding.GlobalConstant -> when (val value = model.constValue(binding.symbol)) {
-            is ConstValue.IntValue -> IrIntConst(value.value.toInt(), value.type)
-            is ConstValue.BoolValue -> IrBoolConst(value.value)
+        is PathBinding.GlobalConstant -> constant(binding.symbol)
+        // `Self::N` / `S::N`：关联常量的符号里带 owner，但值一样在侧表里。
+        is PathBinding.AssociatedValue -> when (val symbol = binding.symbol) {
+            is ConstantSymbol -> constant(symbol)
+            else -> throw IrUnsupported("associated value ${symbol::class.simpleName} is not implemented yet")
         }
         else -> throw IrUnsupported("path ${binding::class.simpleName} is not implemented yet")
+    }
+
+    private fun constant(symbol: ConstantSymbol): IrValue = when (val value = model.constValue(symbol)) {
+        is ConstValue.IntValue -> IrIntConst(value.value.toInt(), value.type)
+        is ConstValue.BoolValue -> IrBoolConst(value.value)
     }
 
     /** `s.x`：字段是 place，先算地址；标量字段 load，结构体字段返回地址。 */
@@ -536,21 +550,72 @@ private class ScalarLowering(
     }
 
     private fun call(expr: CallExprNode): IrValue? = when (val target = model.callTargetOf(expr)) {
-        is CallTarget.UserFunction -> userCall(target, expr)
+        is CallTarget.UserFunction -> directCall(model.functionOf(target.symbol.node), target.signature, expr.args)
+        // UFCS：`S::method(receiver, args)`，语义已把 self 摊成第一个普通参数。
+        is CallTarget.AssociatedFunction -> directCall(model.functionOf(target.symbol.node), target.signature, expr.args)
         is CallTarget.BuiltinFunction -> builtin(target.symbol.name, expr)
         else -> throw IrUnsupported("call target ${target::class.simpleName} is not implemented yet")
     }
 
-    private fun userCall(target: CallTarget.UserFunction, expr: CallExprNode): IrTemp? {
-        val callee = model.functionOf(target.symbol.node)
-        // 对于每一个arg都进行一下lower；若某个实参发散了（如 f(return 1)），调用本身不存在
-        val args = mutableListOf<IrValue>()
-        for (arg in expr.args) {
+    /** 普通函数与关联函数共用的直接调用：实参从左到右求值，某个实参发散则调用不存在。 */
+    private fun directCall(callee: FunctionInfo, signature: FunctionSignature, args: List<ExprNode>): IrTemp? {
+        val values = mutableListOf<IrValue>()
+        for (arg in args) {
             val value = lowerScalar(arg)
             if (builder.current.terminator != null) return null
-            args += value ?: throw IrUnsupported("cannot pass a unit value as an argument")
+            values += value ?: throw IrUnsupported("cannot pass a unit value as an argument")
         }
-        return builder.call(IrGlobalRef(callee.mangledName), args, target.signature.returnType)
+        return builder.call(IrGlobalRef(callee.mangledName), values, signature.returnType)
+    }
+
+    /** `x.m(args)`：receiver 先求值，按语义的 adjustment 链得到 self 实参，再求值显式实参。 */
+    private fun methodCall(expr: MethodCallExprNode): IrValue? = when (val target = model.methodTargetOf(expr)) {
+        is MethodTarget.Inherent -> {
+            val callee = model.functionOf(target.symbol.node)
+            val selfArg = selfArgument(expr.receiver, target.signature, target.adjustment) ?: return null
+            val args = mutableListOf(selfArg)
+            for (arg in expr.args) {
+                val value = lowerScalar(arg)
+                if (builder.current.terminator != null) return null
+                args += value ?: throw IrUnsupported("cannot pass a unit value as an argument")
+            }
+            builder.call(IrGlobalRef(callee.mangledName), args, target.signature.returnType)
+        }
+        else -> throw IrUnsupported("method target ${target::class.simpleName} is not implemented yet")
+    }
+
+    /**
+     * receiver → self 实参。语义的 steps 就是路线图：
+     *   DEREF_REF / DEREF_BOX：当前存储里放的是指针，load 出来继续走；
+     *   BORROW_SHARED / BORROW_MUT：要的是 current 的地址，地址本来就有；
+     *   REBORROW_MUT：把指针值重新传出去；
+     *   steps 为空：receiver 本身就是 self 形参（&self/&mut self 时取指针值）。
+     */
+    private fun selfArgument(
+        receiver: ExprNode,
+        signature: FunctionSignature,
+        adjustment: ReceiverAdjustment,
+    ): IrValue? {
+        val selfParam = signature.selfParam ?: error("selfArgument on a non-method")
+        if (!selfParam.byReference) throw IrUnsupported("by-value self is not implemented yet")
+        // 方法 receiver 在语义上一定是 place（值表达式已物化成 Temporary）。
+        var address = lowerPlace(receiver) ?: return null
+        var type = model.typeOf(receiver)
+        for (step in adjustment.steps) {
+            when (step) {
+                ReceiverStep.DEREF_REF -> {
+                    address = builder.load(type, address)
+                    type = (type as RefType).inner
+                }
+                ReceiverStep.DEREF_BOX -> {
+                    address = builder.load(type, address)
+                    type = (type as BoxType).element
+                }
+                ReceiverStep.BORROW_SHARED, ReceiverStep.BORROW_MUT -> return address
+                ReceiverStep.REBORROW_MUT -> return builder.load(type, address)
+            }
+        }
+        return builder.load(type, address)
     }
 
     private fun builtin(name: String, expr: CallExprNode): IrValue? = when (name) {

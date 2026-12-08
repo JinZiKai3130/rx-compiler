@@ -1,0 +1,7 @@
+struct C { v: i32 }
+impl C {
+    fn get(&self) -> i32 { self.v }
+}
+fn main() {
+    println_i32(C { v: 9 }.get());
+}

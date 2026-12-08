@@ -1,0 +1,8 @@
+struct C { v: i32 }
+impl C {
+    fn owned(self) -> i32 { self.v }
+}
+fn main() {
+    let c = C { v: 5 };
+    println_i32(c.owned());
+}

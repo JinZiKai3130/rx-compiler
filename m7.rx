@@ -1,0 +1,8 @@
+struct C { v: i32 }
+impl C {
+    fn new() -> Self { C { v: 5 } }
+}
+fn main() {
+    let c = C::new();
+    println_i32(c.v);
+}
