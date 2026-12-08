@@ -4,6 +4,7 @@
 > Phase 1a 标量 lowering、Phase 1b（形参/用户函数调用/`get_i32`/`return`/赋值/`as`）已通过 `llvm-as`（2026-12-06）；
 > Phase 2（`if`/`while`/`loop`/`break`/`continue`/`&&`/`||`）与 Phase 3 之一（`place`/`&`/`*`）、
 > 之二（struct 类型/字面量/字段）、之三（方法/UFCS）已通过 `llvm-as`（2026-12-07）；
+> Phase 4 之一（聚合 ABI：按值参数/sret 返回/按值 self）已通过 `llvm-as`（2026-12-08）；
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -710,6 +711,17 @@ Phase 4，明确退出码 3。
 - 聚合参数要提前复制，不能直接把调用方变量的地址传进去；
 - 数组下标 GEP：`getelementptr inbounds [N x T], ptr %arr, i32 0, i32 %i`；
 - `mutable` 只影响语义检查，IR 里 `&T` 和 `&mut T` 都是 `ptr`。
+
+**当前进度（2026-12-08，Phase 4 之一）：** 聚合 ABI 接通。`slots` 从 `IrTemp` 改成
+`IrValue`：标量变量/形参是 alloca 槽，**聚合形参（含按值 `self`）直接映射到 `IrParamRef`**
+（参数 ptr 就是存储，不再复制）。函数参数表里聚合形参的类型写成 `ptr`。聚合返回用隐藏的
+最后一个参数 `ptr %sret`，函数返回 `void`；函数体尾表达式和 `return e` 都先
+`writeValue` 到 `%sret` 再 `ret void`；调用方 `emitCall` 先分配结果槽，把槽地址作为最后一个
+实参传入，表达式值就是槽地址。调用方对所有聚合实参**先复制**（`copyAggregate`：新 alloca +
+整块 load/store），被调方改的是副本。`readValue`/`writeValue` 的聚合判断从 `StructType`
+泛化为 `isAggregate`（struct/数组），`alignOf(ArrayType)=alignOf(element)`，为下一块数组
+做好准备。官方 `methods-and-self` 现在只卡在 `Box`（Phase 5），`structs-and-fields`/`arrays`
+卡在数组下标（Phase 4 之二）。
 
 ### Phase 5：Box、Vec、derive（M4）
 

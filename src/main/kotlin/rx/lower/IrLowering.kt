@@ -8,6 +8,9 @@ private const val FMT_INT = "rx\$fmt\$int"
 private const val FMT_INTLN = "rx\$fmt\$intln"
 private val PTR = RefType(false, UnitType)
 
+/** 聚合返回值的隐藏参数名（`ptr %sret`）。 */
+private const val SRET = "sret"
+
 /** Phase 1a：标量表达式、局部变量和内建输出。 */
 class IrLowering(private val model: SemanticModel) {
 
@@ -81,13 +84,20 @@ private class ScalarLowering(
 
     // 方法的 self 是第 0 个参数（语义把它放在 locals 最前面）；关联函数没有 self。
     private val allParams = listOfNotNull(info.selfLocal) + info.params
+
+    // 聚合返回值不靠寄存器传：函数多一个最后的 ptr 参数，把值写进调用方给的槽。
+    private val sretType = signature.returnType.takeIf { isAggregate(it) }
     private val fn = IrFunction(
         info.mangledName,
-        signature.returnType.takeUnless { it == UnitType },
-        allParams.mapIndexed { i, param -> IrParam("p$i", param.type) },
+        if (sretType != null) null else signature.returnType.takeUnless { it == UnitType },
+        // 这里先确定参数是否有聚合类，如果有聚合类，直接传地址，其它非聚合类类型传本身；
+        // 然后确定返回值是否是聚合类，如是聚合类，则多加一个参数，用于传回返回值
+        allParams.mapIndexed { i, param -> IrParam("p$i", if (isAggregate(param.type)) PTR else param.type) } +
+            listOfNotNull(sretType?.let { IrParam(SRET, PTR) }),
     )
     private val builder = IrBuilder(fn)
-    private val slots = HashMap<LocalSymbol, IrTemp>()
+    // 变量的“存储”：标量是 alloca 的槽；聚合形参直接用调用方传进来的 ptr。
+    private val slots = HashMap<LocalSymbol, IrValue>()
     private val loops = ArrayDeque<LoopContext>()
 
     /** 循环栈项：把语义的 LoopInfo 映射到 lowering 期间才知道的 IR 标签。 */
@@ -101,33 +111,36 @@ private class ScalarLowering(
     }
 
     fun lower(): IrFunction {
-        // 按值 self 需要“复制整个结构体再传”，是 Phase 4 的聚合 ABI；
-        // &self / &mut self 在 IR 里就是第 0 个 ptr 参数。
-        val selfParam = signature.selfParam
-        if (selfParam != null && !selfParam.byReference) {
-            throw IrUnsupported("function '${info.node.name}': by-value self is not implemented yet")
-        }
-        if (signature.returnType is StructType) {
-            throw IrUnsupported("function '${info.node.name}': returning a struct by value is not implemented yet")
-        }
         for (param in info.params) {
             if (param.type == UnitType) throw IrUnsupported("parameter '${param.name}': unit parameters are not implemented yet")
-            // 按值传结构体需要调用方复制 + ptr 传参（Phase 4），先拒绝。
-            if (param.type is StructType) throw IrUnsupported("parameter '${param.name}': by-value struct parameters are not implemented yet")
         }
-        for (local in info.locals) { // 先把所有局部变量拿出来，进行alloca
+        // 聚合形参（含按值 self）在 IR 里是 ptr：调用方已经复制好，参数指针直接当存储，
+        // 所以既不开新槽、也不做 store。
+        val aggregateParams = allParams.filter { isAggregate(it.type) }.toSet()
+        for (local in info.locals) { // 先把需要复制到栈上的局部变量拿出来，进行alloca
             if (local.type == UnitType || local.type == NeverType) continue
             if (!isStorable(local.type)) throw IrUnsupported("local '${local.name}': type ${local.type} is not supported yet")
+            if (local in aggregateParams) continue
             slots[local] = builder.alloca(local.type, alignOf(local.type))
         }
-        // 形参从 SSA 值搬进栈槽；此后它和 let 变量完全一样，只走 load/store
+        // 标量形参从 SSA 值搬进栈槽；聚合形参的 ptr 本身就是存储。
         allParams.forEachIndexed { i, param ->
-            builder.store(param.type, IrParamRef("p$i", param.type), slots.getValue(param))
+            val ref = IrParamRef("p$i", if (isAggregate(param.type)) PTR else param.type)
+            if (isAggregate(param.type)) slots[param] = ref
+            else builder.store(param.type, ref, slots.getValue(param))
         }
 
         val tail = block(info.node.body)
+        // 这里是function的尾表达式(return)，如果是返回值为聚合类型，那么就进行srecType write，直接写进地址去，否则就按照正常的操作
         if (builder.current.terminator == null) {
-            if (signature.returnType == UnitType) builder.ret() else builder.ret(tail!!)
+            when {
+                sretType != null -> {
+                    writeValue(sretType, tail ?: throw IrUnsupported("missing return value"), IrParamRef(SRET, PTR))
+                    builder.ret()
+                }
+                signature.returnType == UnitType -> builder.ret()
+                else -> builder.ret(tail!!)
+            }
         }
         return fn
     }
@@ -290,10 +303,18 @@ private class ScalarLowering(
         else -> throw IrUnsupported("expression ${expr::class.simpleName} is not implemented yet")
     }
 
-    /** `return` 是终结指令：发完 `ret`，当前块就结束了，没有值交给上层。 */
+    /** `return` 是终结指令：发完 `ret`（聚合返回先写进 sret），当前块就结束了。 */
     private fun ret(expr: ReturnExprNode): IrValue? {
         val value = expr.value?.let { lowerScalar(it) }
-        if (value == null) builder.ret() else builder.ret(value)
+        if (builder.current.terminator != null) return null
+        if (sretType != null) {
+            writeValue(sretType, value ?: throw IrUnsupported("missing return value"), IrParamRef(SRET, PTR))
+            builder.ret() // 直接返回void
+        } else if (value == null) {
+            builder.ret()
+        } else {
+            builder.ret(value)
+        }
         return null
     }
 
@@ -517,22 +538,29 @@ private class ScalarLowering(
     }
 
     /**
-     * 读取一个存储位置的值。标量直接 load；聚合（结构体）在 IR 里用
+     * 读取一个存储位置的值。标量直接 load；聚合（结构体/数组）在 IR 里用
      * 「指向存储的指针」表示，所以原样返回地址，不复制。
      */
     private fun readValue(type: Type, address: IrValue): IrValue =
-        if (type is StructType) address else builder.load(type, address)
+        if (isAggregate(type)) address else builder.load(type, address)
 
     /**
      * 写入一个存储位置。标量直接 store；聚合先从源地址 load 出整个值，
      * 再 store 到目标（按位复制，等价于 C 的结构体赋值）。
      */
     private fun writeValue(type: Type, value: IrValue, address: IrValue) {
-        if (type is StructType) {
+        if (isAggregate(type)) {
             builder.store(type, builder.load(type, value), address)
         } else {
             builder.store(type, value, address)
         }
+    }
+
+    /** 复制一份聚合：新开槽，整块 load/store。用于按值传参和按值 self。 */
+    private fun copyAggregate(type: Type, value: IrValue): IrValue {
+        val copy = builder.alloca(type, alignOf(type))
+        writeValue(type, value, copy)
+        return copy
     }
 
     private fun binOpOf(op: AssignOp): BinOp = when (op) {
@@ -558,14 +586,34 @@ private class ScalarLowering(
     }
 
     /** 普通函数与关联函数共用的直接调用：实参从左到右求值，某个实参发散则调用不存在。 */
-    private fun directCall(callee: FunctionInfo, signature: FunctionSignature, args: List<ExprNode>): IrTemp? {
+    private fun directCall(callee: FunctionInfo, signature: FunctionSignature, args: List<ExprNode>): IrValue? {
+        val values = callArguments(args) ?: return null
+        return emitCall(callee.mangledName, values, signature.returnType)
+    }
+
+    /** 实参从左到右求值；聚合实参先复制一份再传指针（被调方改的是副本）。 */
+    private fun callArguments(args: List<ExprNode>): MutableList<IrValue>? {
         val values = mutableListOf<IrValue>()
         for (arg in args) {
             val value = lowerScalar(arg)
             if (builder.current.terminator != null) return null
-            values += value ?: throw IrUnsupported("cannot pass a unit value as an argument")
+            val v = value ?: throw IrUnsupported("cannot pass a unit value as an argument")
+            val type = model.typeOf(arg)
+            values += if (isAggregate(type)) copyAggregate(type, v) else v
         }
-        return builder.call(IrGlobalRef(callee.mangledName), values, signature.returnType)
+        return values
+    }
+
+    /** 发调用：聚合返回值通过隐藏的 sret 指针写回，表达式值就是那块槽的地址。 */
+    private fun emitCall(name: String, args: MutableList<IrValue>, retType: Type): IrValue? {
+        // 遇到聚合类的返回值，直接alloca一下这个地方
+        if (isAggregate(retType)) {
+            val slot = builder.alloca(retType, alignOf(retType))
+            args += slot
+            builder.call(IrGlobalRef(name), args, UnitType)
+            return slot
+        }
+        return builder.call(IrGlobalRef(name), args, retType)
     }
 
     /** `x.m(args)`：receiver 先求值，按语义的 adjustment 链得到 self 实参，再求值显式实参。 */
@@ -573,13 +621,9 @@ private class ScalarLowering(
         is MethodTarget.Inherent -> {
             val callee = model.functionOf(target.symbol.node)
             val selfArg = selfArgument(expr.receiver, target.signature, target.adjustment) ?: return null
-            val args = mutableListOf(selfArg)
-            for (arg in expr.args) {
-                val value = lowerScalar(arg)
-                if (builder.current.terminator != null) return null
-                args += value ?: throw IrUnsupported("cannot pass a unit value as an argument")
-            }
-            builder.call(IrGlobalRef(callee.mangledName), args, target.signature.returnType)
+            val values = mutableListOf(selfArg)
+            values += callArguments(expr.args) ?: return null
+            emitCall(callee.mangledName, values, target.signature.returnType)
         }
         else -> throw IrUnsupported("method target ${target::class.simpleName} is not implemented yet")
     }
@@ -589,7 +633,8 @@ private class ScalarLowering(
      *   DEREF_REF / DEREF_BOX：当前存储里放的是指针，load 出来继续走；
      *   BORROW_SHARED / BORROW_MUT：要的是 current 的地址，地址本来就有；
      *   REBORROW_MUT：把指针值重新传出去；
-     *   steps 为空：receiver 本身就是 self 形参（&self/&mut self 时取指针值）。
+     *   steps 为空：receiver 本身就是 self 形参（&self/&mut self 时取指针值）；
+     *   按值 self：receiver 走到对象后复制一份，传它的地址。
      */
     private fun selfArgument(
         receiver: ExprNode,
@@ -597,7 +642,6 @@ private class ScalarLowering(
         adjustment: ReceiverAdjustment,
     ): IrValue? {
         val selfParam = signature.selfParam ?: error("selfArgument on a non-method")
-        if (!selfParam.byReference) throw IrUnsupported("by-value self is not implemented yet")
         // 方法 receiver 在语义上一定是 place（值表达式已物化成 Temporary）。
         var address = lowerPlace(receiver) ?: return null
         var type = model.typeOf(receiver)
@@ -615,7 +659,8 @@ private class ScalarLowering(
                 ReceiverStep.REBORROW_MUT -> return builder.load(type, address)
             }
         }
-        return builder.load(type, address)
+        // steps 为空：&self/&mut self 要指针值；按值 self 要一份副本的地址。
+        return if (selfParam.byReference) builder.load(type, address) else copyAggregate(type, address)
     }
 
     private fun builtin(name: String, expr: CallExprNode): IrValue? = when (name) {
@@ -656,12 +701,16 @@ private class ScalarLowering(
     // 引用在 IR 里就是一个 ptr（RV32 上 4 字节），和 i32 一样属于「一个机器字」的标量。
     private fun isScalar(type: Type) = type is IntegerType || type == BoolType || type is RefType
 
-    // 能开槽的类型：标量 + 结构体（结构体是 aggregate，住在一块存储里）。
-    private fun isStorable(type: Type) = isScalar(type) || type is StructType
+    // 聚合 = 住在一块存储里、按值使用时要整块复制的类型。
+    private fun isAggregate(type: Type) = type is StructType || type is ArrayType
+
+    // 能开槽的类型：标量 + 聚合。
+    private fun isStorable(type: Type) = isScalar(type) || isAggregate(type)
 
     private fun alignOf(type: Type): Int = when (type) {
         BoolType -> 1
         is StructType -> model.structs.first { it.symbol.name == type.name }.layout!!.align
+        is ArrayType -> alignOf(type.element) // 数组的 align 跟元素走
         else -> 4 // ptr 的 align 也是 4
     }
 }
