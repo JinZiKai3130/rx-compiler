@@ -8,6 +8,7 @@
 > Phase 4 之二（数组：字面量、下标读写、`lowerPlace` 递归、`.len()`）与
 > 之三（引用调整：`adjustmentOf` 执行、引用比较逐层解引用）已通过 `llvm-as`（2026-12-09）；
 > Phase 5 之一（Box：`Box::new`、深拷贝 `Box::clone`、嵌套解引用）已通过 `llvm-as`（2026-12-09）；
+> Phase 5 之二（Vec：命名类型、`new`/`len`/`is_empty`、下标读写）已通过 `llvm-as`（2026-12-09）；
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -809,6 +810,21 @@ Vec 留给下一步。深拷贝后新旧盒子完全独立（新堆块、不 fre
 
 下一步：`Vec::new`（`{ptr,i32,i32}` 头部 + VecType 的存储/值语义）、Vec 的 push/len/remove，
 然后 derive（`DerivedClone` / `partial_eq`）。
+
+**Phase 5 之二（Vec Round 1）：** `Vec<T>` 按「内联 12 字节头部」处理（`LayoutPass` 早就是
+12/4）：`llvmType(VecType)` 预留的 `%rx$Vec$T` 终于在 typeDefs 里发出。`structTypeDefs()`
+先递归收集所有用到的 VecType（函数签名/局部/struct 字段，含 `Box`/数组/Vec 嵌套），
+按元素类型单态化发 `%rx$Vec$T = type { ptr, i32, i32 }`（`typeName` 改为公开）；
+`printable(VecType)` = 对应名字已发，含 Vec 字段的 struct 也一起输出。`isAggregate` 加
+`VecType` → let/赋值/参数/返回/if 结果槽全部复用「值=地址」约定（ABI 自动 ptr 参数 + sret）；
+`sizeOf(VecType)=12`。`IrBuilder` 新增 `vecFieldPtr(vec, base, index, fieldType)`（头部字段 GEP）
+与 `elemPtr(element, base, index)`（`getelementptr inbounds T, ptr %data, i32 %i`，无前导 0）。
+`Vec::<T>::new()` → 开头部槽、`data=null`/`len=0`/`cap=0`，表达式值 = 槽地址。
+`v[i]` 读/写：`lowerPlace` Index 分支加 VecType → 头部字段 0 `load ptr` 得 data → `elemPtr`。
+`MethodTarget.Builtin` 的 `len`/`is_empty` → load 头部字段 1（usize 也是 i32），`is_empty` =
+`icmp eq 0`。新测试 `dev/ir-tests/vec/f1–f4`（new+len/is_empty、`&mut Vec`/`&Vec` 下标读写、
+Vec 字段+sret 返回、嵌套 `Vec<Vec<i32>>` 命名），全套 65/65 PASS。官方 38/60，剩余 22 条中
+~19 条只卡 `Vec.push`；下一步 Round 2：push（增长 + memcpy）、remove。
 
 ### Phase 6：全量语料与边界（M5）
 

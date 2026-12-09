@@ -47,12 +47,27 @@ class IrLowering(private val model: SemanticModel) {
     }
 
     /**
-     * 结构体 → LLVM 命名类型。只输出字段都能直接打印的结构体：
-     * `Vec` 的命名类型还没定义（Phase 5），含 Vec 字段的结构体先跳过。
-     * 依赖别的结构体时等被依赖者先输出（每轮至少能多输出一个）。
+     * 命名类型输出：先发 `%rx$Vec$T = type { ptr, i32, i32 }`（Vec 头部，
+     * 元素类型只影响名字，不影响字段），再发结构体。结构体只输出字段都能
+     * 直接打印的类型；依赖别的结构体时等被依赖者先输出（每轮至少能多输出一个）。
      */
     private fun structTypeDefs(): List<IrTypeDef> {
         val defs = mutableListOf<IrTypeDef>()
+        // 收集所有用到的 VecType（含嵌套 Box/数组/Vec），按元素类型单态化。
+        val vecs = linkedSetOf<VecType>()
+        for (info in model.functions) {
+            info.signature?.let { signature ->
+                signature.paramTypes.forEach { collectVecTypes(it, vecs) }
+                collectVecTypes(signature.returnType, vecs)
+            }
+            info.locals.forEach { collectVecTypes(it.type, vecs) }
+        }
+        for (info in model.structs) {
+            info.layout?.fields?.forEach { collectVecTypes(it.type, vecs) }
+        }
+        // 这里重新全部重新放在defs中
+        for (vec in vecs) defs += IrTypeDef("Vec$" + typeName(vec.element), listOf(PTR, I32Type, I32Type))
+
         var changed = true
         while (changed) {
             changed = false
@@ -67,8 +82,23 @@ class IrLowering(private val model: SemanticModel) {
         return defs
     }
 
+    /** 递归收集 VecType：元素或包在数组/Box/引用里的也要收集。 */
+    private fun collectVecTypes(type: Type, out: MutableSet<VecType>) {
+        when (type) {
+            is VecType -> {
+                out += type
+                collectVecTypes(type.element, out)
+            }
+            is ArrayType -> collectVecTypes(type.element, out)
+            is BoxType -> collectVecTypes(type.element, out)
+            is RefType -> collectVecTypes(type.inner, out)
+            else -> {}
+        }
+    }
+
     private fun printable(type: Type, defs: List<IrTypeDef>): Boolean = when (type) {
         is IntegerType, BoolType, is RefType, is BoxType -> true
+        is VecType -> defs.any { it.name == "Vec$" + typeName(type.element) }
         is ArrayType -> printable(type.element, defs)
         is StructType -> defs.any { it.name == type.name }
         else -> false
@@ -582,6 +612,11 @@ private class ScalarLowering(
             if (builder.current.terminator != null) return null
             when (container) {
                 is ArrayType -> builder.indexPtr(container, address, index)
+                is VecType -> {
+                    // Vec 头部第 0 个字段是 data；堆上元素地址没有前导 0 下标。
+                    val data = builder.load(PTR, builder.vecFieldPtr(container, address, 0, PTR))
+                    builder.elemPtr(container.element, data, index)
+                }
                 else -> throw IrUnsupported("indexing ${container::class.simpleName} is not implemented yet")
             }
         }
@@ -715,8 +750,18 @@ private class ScalarLowering(
      * `Box::<T>::clone(&b)`（UFCS 形式）：实参本身就是 &Box<T>，直接深拷贝。
      */
     private fun containerCall(expr: CallExprNode, target: CallTarget.BuiltinContainer): IrValue? {
-        val box = target.containerType as? BoxType
-            ?: throw IrUnsupported("container ${target.containerType} is not implemented yet")
+        val container = target.containerType
+        if (container is VecType) {
+            if (target.method != "new") throw IrUnsupported("Vec method '${target.method}' is not implemented yet")
+            // Vec::<T>::new()：头部三字清零（data=null、len=0、cap=0），表达式值是槽地址。
+            val slot = builder.alloca(container, alignOf(container))
+            builder.store(PTR, IrNull, builder.vecFieldPtr(container, slot, 0, PTR))
+            builder.store(I32Type, IrIntConst(0), builder.vecFieldPtr(container, slot, 1, I32Type))
+            builder.store(I32Type, IrIntConst(0), builder.vecFieldPtr(container, slot, 2, I32Type))
+            return slot
+        }
+        val box = container as? BoxType
+            ?: throw IrUnsupported("container $container is not implemented yet")
         if (target.method == "clone") {
             val self = lowerChecked(expr.args[0]) ?: throw IrUnsupported("unit value in Box::clone")
             if (builder.current.terminator != null) return null
@@ -734,8 +779,23 @@ private class ScalarLowering(
         return heap
     }
 
-    /** 内建容器方法：目前只有 Box 的 `clone`（`b.clone()` 形式）。 */
+    /** 内建容器方法：目前有 Box 的 `clone` 与 Vec 的 `len`/`is_empty`。 */
     private fun builtinMethod(expr: MethodCallExprNode, target: MethodTarget.Builtin): IrValue? {
+        val vec = target.containerType as? VecType
+        if (vec != null) {
+            val self = selfArgument(expr.receiver, target.signature, target.adjustment) ?: return null
+            return when (target.method) {
+                // 头部第 1 个字段是 len；load 类型直接用表达式类型（usize 也是 i32）。
+                "len" -> builder.load(useType(expr), builder.vecFieldPtr(vec, self, 1, I32Type))
+                "is_empty" -> builder.binary(
+                    "icmp", I32Type,
+                    builder.load(I32Type, builder.vecFieldPtr(vec, self, 1, I32Type)),
+                    IrIntConst(0),
+                    listOf("eq"),
+                )
+                else -> throw IrUnsupported("Vec.${target.method} is not implemented yet")
+            }
+        }
         val box = target.containerType as? BoxType
         if (box != null && target.method == "clone") {
             // selfArgument 给出盒子所在存储的地址（&self 就是地址，零指令）。
@@ -921,8 +981,8 @@ private class ScalarLowering(
     private fun isScalar(type: Type) =
         type is IntegerType || type == BoolType || type is RefType || type is BoxType
 
-    // 聚合 = 住在一块存储里、按值使用时要整块复制的类型。
-    private fun isAggregate(type: Type) = type is StructType || type is ArrayType
+    // 聚合 = 住在一块存储里、按值使用时要整块复制的类型（Vec 头部是 12 字节内联值）。
+    private fun isAggregate(type: Type) = type is StructType || type is ArrayType || type is VecType
 
     // 能开槽的类型：标量 + 聚合。
     private fun isStorable(type: Type) = isScalar(type) || isAggregate(type)
@@ -946,6 +1006,7 @@ private class ScalarLowering(
         BoolType -> 1
         is StructType -> model.structs.first { it.symbol.name == type.name }.layout!!.size
         is ArrayType -> type.length.toInt() * sizeOf(type.element)
+        is VecType -> 12 // 头部三字：data / len / cap
         else -> 4 // 整数 / 引用 / Box 都是 4 字节
     }
 }

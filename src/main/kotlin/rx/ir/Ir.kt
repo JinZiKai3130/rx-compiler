@@ -123,6 +123,17 @@ class IrBuilder(private val function: IrFunction) {
     fun indexPtr(array: ArrayType, base: IrValue, index: IrValue): IrTemp =
         gep(array, base, index, array.element)
 
+    /** Vec 头部字段：`getelementptr inbounds %rx$Vec$T, ptr %base, i32 0, i32 index`。 */
+    fun vecFieldPtr(vec: VecType, base: IrValue, index: Int, fieldType: Type): IrTemp =
+        gep(vec, base, IrIntConst(index), fieldType)
+
+    /** 堆缓冲第 i 个元素的地址：base 已指向首元素，只需要一个下标（没有前导 0）。 */
+    fun elemPtr(element: Type, base: IrValue, index: IrValue): IrTemp {
+        val result = temp(RefType(false, element))
+        emit(IrInstr("gep", result = result, type = element, operands = listOf(base, index)))
+        return result
+    }
+
     fun binary(op: String, type: Type, left: IrValue, right: IrValue, attrs: List<String> = emptyList()): IrTemp {
         val result = temp(if (op == "icmp") BoolType else type)
         emit(IrInstr(op, result = result, type = type, operands = listOf(left, right), attrs = attrs))
@@ -191,7 +202,8 @@ fun llvmType(type: Type): String = when (type) {
     UnknownType -> error("UnknownType cannot be printed")
 }
 
-private fun typeName(type: Type): String = when (type) {
+/** 类型 → 单态化名字片段（`Vec<T>` 的命名类型要用：`%rx$Vec$i32`）。 */
+fun typeName(type: Type): String = when (type) {
     is IntegerType -> type.toString()
     BoolType -> "bool"
     is StructType -> type.name
