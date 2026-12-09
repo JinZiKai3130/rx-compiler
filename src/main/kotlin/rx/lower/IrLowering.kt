@@ -131,15 +131,17 @@ private class ScalarLowering(
         }
 
         val tail = block(info.node.body)
+        // 函数体本身也是一个 coercion 站点（BodyChecker 在 body 节点上记了 adjustment）
+        val tailValue = tail?.let { applyAdjustment(info.node.body, it) }
         // 这里是function的尾表达式(return)，如果是返回值为聚合类型，那么就进行srecType write，直接写进地址去，否则就按照正常的操作
         if (builder.current.terminator == null) {
             when {
                 sretType != null -> {
-                    writeValue(sretType, tail ?: throw IrUnsupported("missing return value"), IrParamRef(SRET, PTR))
+                    writeValue(sretType, tailValue ?: throw IrUnsupported("missing return value"), IrParamRef(SRET, PTR))
                     builder.ret()
                 }
                 signature.returnType == UnitType -> builder.ret()
-                else -> builder.ret(tail!!)
+                else -> builder.ret(tailValue!!)
             }
         }
         return fn
@@ -149,7 +151,7 @@ private class ScalarLowering(
         when (stmt) {
             is LetNode -> {
                 val symbol = model.localOf(stmt)
-                val value = lowerScalar(stmt.initializer)
+                val value = lowerChecked(stmt.initializer)
                 if (value != null) writeValue(symbol.type, value, slots.getValue(symbol))
             }
             is ExprStmtNode -> lowerScalar(stmt.expr)
@@ -182,7 +184,8 @@ private class ScalarLowering(
         builder.switchTo(thenBlock)
         val thenValue = block(expr.thenblock)
         if (builder.current.terminator == null) {
-            if (slot != null) writeValue(type, thenValue!!, slot)
+            // 分支值也是 coercion 站点（if-LUB 的 adjustment 记在分支节点上）
+            if (slot != null) writeValue(type, applyAdjustment(expr.thenblock, thenValue!!), slot)
             builder.br(mergeBlock.label)
             reachesMerge = true
         }
@@ -192,7 +195,7 @@ private class ScalarLowering(
             builder.switchTo(elseBlock!!)
             val elseValue = if (elseBranch is BlockExprNode) block(elseBranch) else lowerScalar(elseBranch)
             if (builder.current.terminator == null) {
-                if (slot != null) writeValue(type, elseValue!!, slot)
+                if (slot != null) writeValue(type, applyAdjustment(elseBranch, elseValue!!), slot)
                 builder.br(mergeBlock.label)
                 reachesMerge = true
             }
@@ -263,7 +266,7 @@ private class ScalarLowering(
 
     private fun lowerBreak(expr: BreakExprNode): IrValue? {
         val ctx = loops.last { it.info === model.breakTargetOf(expr) }
-        val value = expr.value?.let { lowerScalar(it) } // 将break的取出来
+        val value = expr.value?.let { lowerChecked(it) } // 将break的取出来（按 LUB 类型调整）
         if (builder.current.terminator != null) return null
 
         // 将break的值直接存进slot
@@ -307,7 +310,7 @@ private class ScalarLowering(
 
     /** `return` 是终结指令：发完 `ret`（聚合返回先写进 sret），当前块就结束了。 */
     private fun ret(expr: ReturnExprNode): IrValue? {
-        val value = expr.value?.let { lowerScalar(it) }
+        val value = expr.value?.let { lowerChecked(it) }
         if (builder.current.terminator != null) return null
         if (sretType != null) {
             writeValue(sretType, value ?: throw IrUnsupported("missing return value"), IrParamRef(SRET, PTR))
@@ -359,7 +362,7 @@ private class ScalarLowering(
         val index = model.structInfoOf(symbol).fieldIndex
         val slot = builder.alloca(type, layout.align) // 开一个大小为align区域
         for (field in expr.fields) {
-            val value = lowerScalar(field.value) ?: throw IrUnsupported("unit value in struct literal")
+            val value = lowerChecked(field.value) ?: throw IrUnsupported("unit value in struct literal")
             if (builder.current.terminator != null) return null
             val i = index.getValue(field.name)
             // 写每一个field当中的值，进行store
@@ -378,7 +381,7 @@ private class ScalarLowering(
         val slot = builder.alloca(type, alignOf(type))
         val repeat = expr.repeat
         if (repeat != null) { // 是repeat模式
-            val value = lowerScalar(repeat.element) ?: throw IrUnsupported("unit value in array literal")
+            val value = lowerChecked(repeat.element) ?: throw IrUnsupported("unit value in array literal")
             if (builder.current.terminator != null) return null // 元素表达式发散
             for (i in 0 until type.length) {
                 writeValue(type.element, value, builder.indexPtr(type, slot, IrIntConst(i.toInt())))
@@ -387,7 +390,7 @@ private class ScalarLowering(
         }
         // 非repeat模式
         for ((i, element) in expr.elements.withIndex()) {
-            val value = lowerScalar(element) ?: throw IrUnsupported("unit value in array literal")
+            val value = lowerChecked(element) ?: throw IrUnsupported("unit value in array literal")
             if (builder.current.terminator != null) return null
             writeValue(type.element, value, builder.indexPtr(type, slot, IrIntConst(i)))
         }
@@ -402,12 +405,11 @@ private class ScalarLowering(
             if (builder.current.terminator != null) return null // 地址里的临时值发散
             return readValue(model.typeOf(expr), address!!)
         }
-        val value = lowerScalar(expr.operand)
+        val value = lowerChecked(expr.operand)
         if (builder.current.terminator != null) return null // 操作数发散（如 `-(return 1)`）
         if (value == null) throw IrUnsupported("unit operand in unary expression")
-        val type = model.typeOf(expr.operand)
-        // `-&x` / `!&x`：语义会记一条 DEREF_REF 调整，IR 还没实现“应用 adjustment”。
-        if (type is RefType) throw IrUnsupported("operators on references are not implemented yet")
+        // `-&x` / `!&x`：语义记了 DEREF_REF，上面 lowerChecked 已经执行完了。
+        val type = useType(expr.operand)
         return when (expr.op) {
             UnOp.NEG -> builder.binary("sub", type, IrIntConst(0), value)
             UnOp.NOT -> if (type == BoolType) builder.binary("xor", type, value, IrBoolConst(true))
@@ -416,22 +418,48 @@ private class ScalarLowering(
         }
     }
 
-    private fun binary(expr: BinaryExprNode): IrValue? {
-        if (expr.op == BinOp.AND || expr.op == BinOp.OR) return logical(expr)
-        val left = lowerScalar(expr.left)
-        if (builder.current.terminator != null) return null // 左侧发散
-        val right = lowerScalar(expr.right)
-        if (builder.current.terminator != null) return null // 右侧发散
-        val type = model.typeOf(expr.left)
-        // 引用参与的运算符（如 `&a + &b`、`p == q`）需要先按语义的 adjustment 解引用，
-        // 这一步还没做；现在明确拒绝，避免悄悄按地址运算。
-        if (type is RefType) throw IrUnsupported("operators on references are not implemented yet")
-        return binaryOp(
-            expr.op,
-            type,
-            left ?: throw IrUnsupported("unit operand in binary expression"),
-            right ?: throw IrUnsupported("unit operand in binary expression"),
-        )
+    private fun binary(expr: BinaryExprNode): IrValue? = when (expr.op) {
+        BinOp.AND, BinOp.OR -> logical(expr)
+        // 相等/排序不做 adjustment：引用比的是被指对象，单独走 comparison()
+        BinOp.EQ, BinOp.NE, BinOp.LT, BinOp.LE, BinOp.GT, BinOp.GE -> comparison(expr)
+        else -> {
+            // 算术/位运算/移位：语义给引用操作数记了 DEREF_REF，照着执行
+            val left = lowerChecked(expr.left) ?: throw IrUnsupported("unit operand in binary expression")
+            if (builder.current.terminator != null) return null // 左侧发散
+            val right = lowerChecked(expr.right) ?: throw IrUnsupported("unit operand in binary expression")
+            if (builder.current.terminator != null) return null // 右侧发散
+            binaryOp(expr.op, useType(expr.left), left, right)
+        }
+    }
+
+    /**
+     * 相等/排序的引用规则：语义在这里**不**记 adjustment（`&a < &mut b` 直接比较被指值），
+     * 但 IR 必须真的解引用：`&a` → load i32；`&&a` → load ptr 再 load i32。
+     * 剥完全部引用层后必须是标量；聚合引用比较等 Phase 5 的 derive(PartialEq)。
+     */
+    private fun comparison(expr: BinaryExprNode): IrValue? {
+        val left = lowerScalar(expr.left) ?: throw IrUnsupported("unit operand in comparison")
+        if (builder.current.terminator != null) return null
+        val right = lowerScalar(expr.right) ?: throw IrUnsupported("unit operand in comparison")
+        if (builder.current.terminator != null) return null
+        val (leftValue, type) = derefForCompare(left, model.typeOf(expr.left))
+        val (rightValue, _) = derefForCompare(right, model.typeOf(expr.right))
+        return binaryOp(expr.op, type, leftValue, rightValue)
+    }
+
+    /** 逐层 load 掉引用，返回真正参与比较的标量值和它的类型。 */
+    private fun derefForCompare(value: IrValue, type: Type): Pair<IrValue, Type> {
+        var currentValue = value
+        var currentType = type
+        while (currentType is RefType) {
+            val inner = currentType.inner
+            currentValue = builder.load(inner, currentValue) // 存储里放的是 inner，不是引用本身
+            currentType = inner
+        }
+        if (!isScalar(currentType)) {
+            throw IrUnsupported("comparing ${currentType::class.simpleName} needs derive(PartialEq) (Phase 5)")
+        }
+        return currentValue to currentType
     }
 
     /** `&&`/`||`：短路 = 控制流。分支前先 store 短路答案，右侧求值完再覆盖。 */
@@ -460,27 +488,29 @@ private class ScalarLowering(
 
     /** 二元运算指令发射；普通二元表达式与复合赋值共用。 */
     private fun binaryOp(op: BinOp, type: Type, left: IrValue, right: IrValue): IrValue {
-        val integer = type as? IntegerType
         return when (op) {
             BinOp.ADD -> builder.binary("add", type, left, right)
             BinOp.SUB -> builder.binary("sub", type, left, right)
             BinOp.MUL -> builder.binary("mul", type, left, right)
-            BinOp.DIV -> builder.binary(if (integer!!.signed) "sdiv" else "udiv", type, left, right)
-            BinOp.MOD -> builder.binary(if (integer!!.signed) "srem" else "urem", type, left, right)
+            BinOp.DIV -> builder.binary(if (signed(type)) "sdiv" else "udiv", type, left, right)
+            BinOp.MOD -> builder.binary(if (signed(type)) "srem" else "urem", type, left, right)
             BinOp.SHL -> builder.binary("shl", type, left, mask(right, type))
-            BinOp.SHR -> builder.binary(if (integer!!.signed) "ashr" else "lshr", type, left, mask(right, type))
+            BinOp.SHR -> builder.binary(if (signed(type)) "ashr" else "lshr", type, left, mask(right, type))
             BinOp.BIT_AND -> builder.binary("and", type, left, right)
             BinOp.BIT_OR -> builder.binary("or", type, left, right)
             BinOp.BIT_XOR -> builder.binary("xor", type, left, right)
             BinOp.EQ -> builder.binary("icmp", type, left, right, listOf("eq"))
             BinOp.NE -> builder.binary("icmp", type, left, right, listOf("ne"))
-            BinOp.LT -> builder.binary("icmp", type, left, right, listOf(if (integer!!.signed) "slt" else "ult"))
-            BinOp.LE -> builder.binary("icmp", type, left, right, listOf(if (integer!!.signed) "sle" else "ule"))
-            BinOp.GT -> builder.binary("icmp", type, left, right, listOf(if (integer!!.signed) "sgt" else "ugt"))
-            BinOp.GE -> builder.binary("icmp", type, left, right, listOf(if (integer!!.signed) "sge" else "uge"))
+            BinOp.LT -> builder.binary("icmp", type, left, right, listOf(if (signed(type)) "slt" else "ult"))
+            BinOp.LE -> builder.binary("icmp", type, left, right, listOf(if (signed(type)) "sle" else "ule"))
+            BinOp.GT -> builder.binary("icmp", type, left, right, listOf(if (signed(type)) "sgt" else "ugt"))
+            BinOp.GE -> builder.binary("icmp", type, left, right, listOf(if (signed(type)) "sge" else "uge"))
             BinOp.AND, BinOp.OR -> error("handled above")
         }
     }
+
+    /** 有符号性只决定 opcode 的选择；bool 没有符号，按 true 走（i1 上两套等价）。 */
+    private fun signed(type: Type) = (type as? IntegerType)?.signed ?: true
 
     private fun mask(value: IrValue, type: Type): IrValue =
         builder.binary("and", type, value, IrIntConst(31))
@@ -496,7 +526,7 @@ private class ScalarLowering(
     private fun assign(expr: AssignExprNode): IrValue? {
         val type = model.typeOf(expr.target)
         if (expr.op == AssignOp.ASSIGN) { // 普通赋值：先算右边，再算左边 place
-            val value = lowerScalar(expr.value)
+            val value = lowerChecked(expr.value)
             if (builder.current.terminator != null) return null
             if (type == UnitType || type == NeverType) return null // 没有槽可写
             val address = lowerPlace(expr.target) ?: return null
@@ -506,7 +536,7 @@ private class ScalarLowering(
         // 复合赋值：先取 place 和旧值，再算右边；目标地址只算一次
         val address = lowerPlace(expr.target) ?: return null
         val current = builder.load(type, address)
-        val rhs = lowerScalar(expr.value)
+        val rhs = lowerChecked(expr.value)
         if (builder.current.terminator != null) return null
         val result = binaryOp(binOpOf(expr.op), type, current, rhs ?: throw IrUnsupported("unit value in compound assignment"))
         builder.store(type, result, address)
@@ -612,6 +642,43 @@ private class ScalarLowering(
         return copy
     }
 
+    /** 使用点的有效类型：语义记了 adjustment 就用调整后的目标类型，否则用表达式自己的类型。 */
+    private fun useType(expr: ExprNode): Type =
+        model.adjustmentOf(expr)?.to ?: model.typeOf(expr)
+
+    /** 求值一个表达式并执行语义记下的类型调整（coercion）。 */
+    private fun lowerChecked(expr: ExprNode): IrValue? {
+        val value = lowerScalar(expr) ?: return null
+        if (builder.current.terminator != null) return null
+        return applyAdjustment(expr, value)
+    }
+
+    /**
+     * 执行 [TypeAdjustment]。语义已经算好 from → to，IR 只需按同样结构走一遍：
+     *   &mut T → &T      零指令（IR 里都是 ptr）；
+     *   &T → T           readValue：标量 load，聚合的地址本身就是值；
+     *   &Box<..> → &T    load 出 Box 句柄，沿 Box 链逐层重复。
+     * 对应记录里的 steps：MUT_REF_TO_SHARED / DEREF_REF / DEREF_BOX / KEEP。
+     */
+    private fun applyAdjustment(expr: ExprNode, value: IrValue): IrValue {
+        val adjustment = model.adjustmentOf(expr) ?: return value
+        var current = value
+        fun run(from: Type, to: Type) {
+            if (from == to) return
+            when {
+                from is RefType && to is RefType -> run(from.inner, to.inner)
+                from is BoxType -> { // 存储里放的是 Box 句柄
+                    current = builder.load(from, current)
+                    run(from.element, to)
+                }
+                from is RefType && !from.mutable && from.inner == to ->
+                    current = readValue(to, current)
+            }
+        }
+        run(adjustment.from, adjustment.to)
+        return current
+    }
+
     private fun binOpOf(op: AssignOp): BinOp = when (op) {
         AssignOp.ADD_ASSIGN -> BinOp.ADD
         AssignOp.SUB_ASSIGN -> BinOp.SUB
@@ -644,10 +711,11 @@ private class ScalarLowering(
     private fun callArguments(args: List<ExprNode>): MutableList<IrValue>? {
         val values = mutableListOf<IrValue>()
         for (arg in args) {
-            val value = lowerScalar(arg)
+            // 实参也是 coercion 站点（`&mut → &`、共享引用自动解引用等）
+            val value = lowerChecked(arg)
             if (builder.current.terminator != null) return null
             val v = value ?: throw IrUnsupported("cannot pass a unit value as an argument")
-            val type = model.typeOf(arg)
+            val type = useType(arg)
             values += if (isAggregate(type)) copyAggregate(type, v) else v
         }
         return values
@@ -744,7 +812,7 @@ private class ScalarLowering(
     }
 
     private fun printf(format: String, arg: ExprNode) {
-        val value = lowerScalar(arg)
+        val value = lowerChecked(arg)
         if (builder.current.terminator != null) return // 实参发散，调用永远执行不到
         builder.call(
             IrGlobalRef(RuntimeNames.PRINTF),

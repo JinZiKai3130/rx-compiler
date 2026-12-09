@@ -5,7 +5,8 @@
 > Phase 2（`if`/`while`/`loop`/`break`/`continue`/`&&`/`||`）与 Phase 3 之一（`place`/`&`/`*`）、
 > 之二（struct 类型/字面量/字段）、之三（方法/UFCS）已通过 `llvm-as`（2026-12-07）；
 > Phase 4 之一（聚合 ABI：按值参数/sret 返回/按值 self）已通过 `llvm-as`（2026-12-08）；
-> Phase 4 之二（数组：字面量、下标读写、`lowerPlace` 递归、`.len()`）已通过 `llvm-as`（2026-12-09）；
+> Phase 4 之二（数组：字面量、下标读写、`lowerPlace` 递归、`.len()`）与
+> 之三（引用调整：`adjustmentOf` 执行、引用比较逐层解引用）已通过 `llvm-as`（2026-12-09）；
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -739,8 +740,23 @@ Phase 4，明确退出码 3。
 readValue）、`MethodTarget.ArrayLen → IrIntConst(length)`（receiver 仍求值保证副作用，
 `.len()` 零指令）。新增 b1–b7（读写、变量下标+复合赋值、`.len()`、按值数组参数+sret、
 嵌套下标、临时数组下标、`&mut s.a[i]`、struct 数组元素字段）。全套 49/49 `llvm-as` PASS。
-官方 `arrays` 现在只卡在 `Box::new`（Phase 5）。下一步 Phase 4 之三：引用调整
-（operator/实参/返回处的 `&T→T` 等）。
+官方 `arrays` 现在只卡在 `Box::new`（Phase 5）。
+
+**Phase 4 之三（2026-12-09，引用调整）：** 语义侧表的 `TypeAdjustment(from, to, steps)`
+现在被 IR 执行。新增 `useType(expr)`（有 adjustment 用 `to`，否则 `typeOf`）、`lowerChecked(expr)`
+（`lowerScalar` + `applyAdjustment`）、`applyAdjustment`（按 from→to 镜像 steps：
+`&mut T → &T` 零指令；`&T → T` 是 `readValue`——标量 load，聚合的地址就是值；
+`&Box<..> → &T` 逐层 `load ptr` 拿出 Box 句柄）。替换了所有 coercion 站点：let、赋值/复合赋值
+RHS、一元 `-`/`!`、算术/位运算/移位左操作数、struct/数组字面量元素、if 分支（LUB）、loop `break`
+值、`return`/函数尾表达式（adjustment 记在 body 节点上）、实参、`printf` 参数。相等/排序不做
+adjustment（语义不记）：新增 `comparison()` + `derefForCompare()`，引用操作数逐层 load 到标量再
+`icmp`（`&a < &mut b` 比被指值；`&&a < &&b` 是 load ptr 再 load i32）；聚合引用的结构比较留 Phase 5。
+`binaryOp` 的 signedness 改用 `signed(type)`（bool 不再 NPE）。新增 `dev/ir-tests/adj/c1–c5`，
+全套 54/54 PASS；官方 `scalar-reference-operators` 两个文件全过，`references-and-mutability`、
+`reference-lub`、`aggregate-arguments-and-reference-fields`、`evaluation-order`（ordinary）也过。
+官方 codegen 共 32/60 `llvm-as` PASS，剩余全部卡在 Box/Vec/Builtin/derive（Phase 5）。
+
+下一步 Phase 5：Box、Vec、derive（M4）。
 
 ### Phase 5：Box、Vec、derive（M4）
 
