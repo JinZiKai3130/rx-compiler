@@ -7,6 +7,7 @@
 > Phase 4 之一（聚合 ABI：按值参数/sret 返回/按值 self）已通过 `llvm-as`（2026-12-08）；
 > Phase 4 之二（数组：字面量、下标读写、`lowerPlace` 递归、`.len()`）与
 > 之三（引用调整：`adjustmentOf` 执行、引用比较逐层解引用）已通过 `llvm-as`（2026-12-09）；
+> Phase 5 之一（Box：`Box::new`、深拷贝 `Box::clone`、嵌套解引用）已通过 `llvm-as`（2026-12-09）；
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -786,6 +787,28 @@ adjustment（语义不记）：新增 `comparison()` + `derefForCompare()`，引
 验收用例：`box-and-moves`、`vec-operations`、`vec-index-mutability`、`nested-containers`、
 `copy-clone-and-equality`、`trait-dispatch-and-reference-equality`、`recursive-traits`、
 `comprehensive-owned-tree`。
+
+**当前进度（2026-12-09，Phase 5 之一）：** `Box::new` 接通。`BoxType` 加入 `isScalar`
+（IR 里就是一个 ptr，局部/形参/返回/赋值全部复用标量路径），`isStorable` 自动覆盖。
+模块新增 `declare ptr @malloc(i32)`（`RuntimeNames.MALLOC`；REIMU libc 提供，RV32 size_t=i32；
+规范允许泄漏，暂不 `free`）。`CallTarget.BuiltinContainer` → `containerCall()`：
+`Box::<T>::new(v)` = `malloc(sizeOf(T))` + `writeValue(T, v, heap)`，表达式值就是堆地址；
+新增 `sizeOf(type)`（bool 1；整数/引用/Box 4；struct 查 `layout.size`；数组 = 长度 × 元素大小）。
+解引用全部复用现有路径：`*b` 读 = `load ptr` + load；`*b = v` 直接写堆；`**b` 三层 load；
+`p.field` 靠 `stripToContainer` 自动穿过 Box。新测试 `dev/ir-tests/box/d1–d4`（读写、嵌套、
+struct 字段、参数/返回+移动）。全套 58/58 PASS。官方 `methods-and-self`、`reference-coercions`、
+`expected-types` 转绿，codegen 整体 37/60；`box-and-moves` 卡在 `Box::clone`（下一步）。
+
+**Phase 5 之一续（Box 深拷贝）：** `Box::<T>::clone(&b)`（`CallTarget.BuiltinContainer`，UFCS）
+与 `b.clone()`（`MethodTarget.Builtin`）共用 `cloneBox(selfAddress, box)`：从存储 `load ptr` 出
+旧句柄 → `malloc(sizeOf(T))` → `cloneInto(T, src, dst)` 递归复制 → 返回新句柄。
+`cloneInto`：标量/引用 `load+store`；`Box` 再分配新堆块递归；struct 逐字段下降；数组按长度展开；
+Vec 留给下一步。深拷贝后新旧盒子完全独立（新堆块、不 free 旧块）。新测试 `box/e1–e3`
+（UFCS clone 独立性、`Box<P>` 含两个 Box 字段的两层深拷贝、`Box<[i32;3]>` 数组拷贝）；全套
+61/61 PASS；官方 `box-and-moves` 转绿，codegen 38/60。
+
+下一步：`Vec::new`（`{ptr,i32,i32}` 头部 + VecType 的存储/值语义）、Vec 的 push/len/remove，
+然后 derive（`DerivedClone` / `partial_eq`）。
 
 ### Phase 6：全量语料与边界（M5）
 

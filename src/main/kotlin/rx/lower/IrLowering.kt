@@ -33,6 +33,13 @@ class IrLowering(private val model: SemanticModel) {
             isDefinition = false,
             vararg = true,
         )
+        // Box::new 用：REIMU libc 的 malloc(size)，RV32 上 size_t = i32。
+        module.declarations += IrFunction(
+            RuntimeNames.MALLOC,
+            PTR,
+            listOf(IrParam("", I32Type)),
+            isDefinition = false,
+        )
 
         for (info in model.functions) module.definitions += ScalarLowering(model, info).lower()
         module.definitions += mainWrapper()
@@ -698,7 +705,94 @@ private class ScalarLowering(
         // UFCS：`S::method(receiver, args)`，语义已把 self 摊成第一个普通参数。
         is CallTarget.AssociatedFunction -> directCall(model.functionOf(target.symbol.node), target.signature, expr.args)
         is CallTarget.BuiltinFunction -> builtin(target.symbol.name, expr)
+        is CallTarget.BuiltinContainer -> containerCall(expr, target)
         else -> throw IrUnsupported("call target ${target::class.simpleName} is not implemented yet")
+    }
+
+    /**
+     * `Box::<T>::new(v)`：`malloc(size(T))` 拿一块堆内存，把 v 写进去；
+     * 表达式值就是那块堆地址（Box 在 IR 里就是 ptr）。规范允许泄漏，不调 free。
+     * `Box::<T>::clone(&b)`（UFCS 形式）：实参本身就是 &Box<T>，直接深拷贝。
+     */
+    private fun containerCall(expr: CallExprNode, target: CallTarget.BuiltinContainer): IrValue? {
+        val box = target.containerType as? BoxType
+            ?: throw IrUnsupported("container ${target.containerType} is not implemented yet")
+        if (target.method == "clone") {
+            val self = lowerChecked(expr.args[0]) ?: throw IrUnsupported("unit value in Box::clone")
+            if (builder.current.terminator != null) return null
+            return cloneBox(self, box)
+        }
+        if (target.method != "new") throw IrUnsupported("Box method '${target.method}' is not implemented yet")
+        val value = lowerChecked(expr.args[0]) ?: throw IrUnsupported("unit value in Box::new")
+        if (builder.current.terminator != null) return null
+        val heap = builder.call(
+            IrGlobalRef(RuntimeNames.MALLOC),
+            listOf(IrIntConst(sizeOf(box.element))),
+            target.containerType,
+        )!!
+        writeValue(box.element, value, heap)
+        return heap
+    }
+
+    /** 内建容器方法：目前只有 Box 的 `clone`（`b.clone()` 形式）。 */
+    private fun builtinMethod(expr: MethodCallExprNode, target: MethodTarget.Builtin): IrValue? {
+        val box = target.containerType as? BoxType
+        if (box != null && target.method == "clone") {
+            // selfArgument 给出盒子所在存储的地址（&self 就是地址，零指令）。
+            val self = selfArgument(expr.receiver, target.signature, target.adjustment) ?: return null
+            return cloneBox(self, box)
+        }
+        throw IrUnsupported("${target.containerType}.${target.method} is not implemented yet")
+    }
+
+    /** Box 深拷贝：从 selfAddress 读出句柄 → malloc 新块 → 递归克隆内容 → 返回新句柄。 */
+    private fun cloneBox(selfAddress: IrValue, box: BoxType): IrValue {
+        val handle = builder.load(box, selfAddress) // load ptr：存储里是盒子句柄
+        val heap = builder.call(
+            IrGlobalRef(RuntimeNames.MALLOC),
+            listOf(IrIntConst(sizeOf(box.element))),
+            box,
+        )!!
+        cloneInto(box.element, handle, heap)
+        return heap
+    }
+
+    /**
+     * 把 src 指向的存储**深拷贝**到 dst 指向的存储：
+     * 标量/引用直接 load+store；Box 分配新堆块递归；struct/数组逐成员下沉。
+     * 规范允许泄漏，旧堆块不 free。
+     */
+    private fun cloneInto(type: Type, src: IrValue, dst: IrValue) {
+        when (type) {
+            is BoxType -> {
+                val handle = builder.load(type, src)
+                val heap = builder.call(
+                    IrGlobalRef(RuntimeNames.MALLOC),
+                    listOf(IrIntConst(sizeOf(type.element))),
+                    type,
+                )!!
+                cloneInto(type.element, handle, heap)
+                builder.store(type, heap, dst)
+            }
+            is StructType -> {
+                val layout = model.structs.first { it.symbol.name == type.name }.layout!!
+                for (field in layout.fields) {
+                    cloneInto(
+                        field.type,
+                        builder.fieldPtr(type, src, field.index, field.type),
+                        builder.fieldPtr(type, dst, field.index, field.type),
+                    )
+                }
+            }
+            is ArrayType -> {
+                for (i in 0 until type.length) {
+                    val index = IrIntConst(i.toInt())
+                    cloneInto(type.element, builder.indexPtr(type, src, index), builder.indexPtr(type, dst, index))
+                }
+            }
+            is VecType -> throw IrUnsupported("cloning Vec is not implemented yet")
+            else -> builder.store(type, builder.load(type, src), dst) // 标量/引用
+        }
     }
 
     /** 普通函数与关联函数共用的直接调用：实参从左到右求值，某个实参发散则调用不存在。 */
@@ -749,6 +843,7 @@ private class ScalarLowering(
             val array = stripRefTypes(model.typeOf(expr.receiver)) as ArrayType
             IrIntConst(array.length.toInt(), model.typeOf(expr))
         }
+        is MethodTarget.Builtin -> builtinMethod(expr, target)
         else -> throw IrUnsupported("method target ${target::class.simpleName} is not implemented yet")
     }
 
@@ -822,8 +917,9 @@ private class ScalarLowering(
         )
     }
 
-    // 引用在 IR 里就是一个 ptr（RV32 上 4 字节），和 i32 一样属于「一个机器字」的标量。
-    private fun isScalar(type: Type) = type is IntegerType || type == BoolType || type is RefType
+    // 引用和 Box 在 IR 里都是一个 ptr（RV32 上 4 字节），和 i32 一样属于「一个机器字」的标量。
+    private fun isScalar(type: Type) =
+        type is IntegerType || type == BoolType || type is RefType || type is BoxType
 
     // 聚合 = 住在一块存储里、按值使用时要整块复制的类型。
     private fun isAggregate(type: Type) = type is StructType || type is ArrayType
@@ -843,5 +939,13 @@ private class ScalarLowering(
         is StructType -> model.structs.first { it.symbol.name == type.name }.layout!!.align
         is ArrayType -> alignOf(type.element) // 数组的 align 跟元素走
         else -> 4 // ptr 的 align 也是 4
+    }
+
+    /** 字节大小，malloc 需要：标量 1/4，聚合查模型布局（数组 = 长度 × 元素大小）。 */
+    private fun sizeOf(type: Type): Int = when (type) {
+        BoolType -> 1
+        is StructType -> model.structs.first { it.symbol.name == type.name }.layout!!.size
+        is ArrayType -> type.length.toInt() * sizeOf(type.element)
+        else -> 4 // 整数 / 引用 / Box 都是 4 字节
     }
 }
