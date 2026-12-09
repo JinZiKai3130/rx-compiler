@@ -5,6 +5,7 @@
 > Phase 2（`if`/`while`/`loop`/`break`/`continue`/`&&`/`||`）与 Phase 3 之一（`place`/`&`/`*`）、
 > 之二（struct 类型/字面量/字段）、之三（方法/UFCS）已通过 `llvm-as`（2026-12-07）；
 > Phase 4 之一（聚合 ABI：按值参数/sret 返回/按值 self）已通过 `llvm-as`（2026-12-08）；
+> Phase 4 之二 Round A（数组字面量：列表 + `[x; N]` 重复）已通过 `llvm-as`（2026-12-09）；
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -722,6 +723,17 @@ Phase 4，明确退出码 3。
 泛化为 `isAggregate`（struct/数组），`alignOf(ArrayType)=alignOf(element)`，为下一块数组
 做好准备。官方 `methods-and-self` 现在只卡在 `Box`（Phase 5），`structs-and-fields`/`arrays`
 卡在数组下标（Phase 4 之二）。
+
+**当前进度（2026-12-09，Phase 4 之二 Round A）：** 数组字面量接通。`IrBuilder` 的 GEP 统一成
+「基址 + 下标操作数」形式（`gep` 指令的 `operands = [base, i32 0, index]`，printer 直接拼接），
+新增 `indexPtr(array, base, index)` → `getelementptr inbounds [N x T], ptr %arr, i32 0, i32 %i`。
+`ArrayLitNode` → `arrayLit()`：alloca 一块 `[N x T]` 槽，列表形式按源码顺序逐元素
+`writeValue`；重复形式 `[x; N]` 只求值 `x` 一次，同一个值重复写 N 份（N 取
+`model.typeOf(lit) as ArrayType` 的 length；元素是聚合时每次整块 load/store）。
+数组作为聚合，`[x; N]`、嵌套数组、struct 数组字段、数组复制都直接复用 `writeValue`。
+新增 `dev/ir-tests/arr/` 5 条（a1 列表+sret、a2 重复只求值一次、a3 嵌套、a4 struct 字段、
+a5 Copy struct 重复），全套 42/42 `llvm-as` PASS。下一步 Round B：`lowerPlace` 递归重构 +
+下标读写 + `.len()`。
 
 ### Phase 5：Box、Vec、derive（M4）
 

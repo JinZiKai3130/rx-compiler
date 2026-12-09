@@ -286,6 +286,7 @@ private class ScalarLowering(
         is PathExprNode -> path(expr)
         is FieldExprNode -> field(expr)
         is StructLitNode -> structLit(expr)
+        is ArrayLitNode -> arrayLit(expr)
         is MethodCallExprNode -> methodCall(expr)
         is UnaryExprNode -> unary(expr)
         is ReferenceExprNode -> reference(expr)
@@ -356,6 +357,32 @@ private class ScalarLowering(
             val i = index.getValue(field.name)
             // 写每一个field当中的值，进行store
             writeValue(layout.fields[i].type, value, builder.fieldPtr(type, slot, i, layout.fields[i].type))
+        }
+        return slot
+    }
+
+    /**
+     * 数组字面量：开一块 `[N x T]` 槽逐元素写入，返回槽地址（数组和结构体一样按「指针即值」）。
+     *   `[a, b, c]` → 从左到右求值，按下标写入；
+     *   `[x; N]`    → x 只求值一次，同一个值重复写 N 份（元素是聚合时每次整块复制）。
+     */
+    private fun arrayLit(expr: ArrayLitNode): IrValue? {
+        val type = model.typeOf(expr) as ArrayType
+        val slot = builder.alloca(type, alignOf(type))
+        val repeat = expr.repeat
+        if (repeat != null) { // 是repeat模式
+            val value = lowerScalar(repeat.element) ?: throw IrUnsupported("unit value in array literal")
+            if (builder.current.terminator != null) return null // 元素表达式发散
+            for (i in 0 until type.length) {
+                writeValue(type.element, value, builder.indexPtr(type, slot, IrIntConst(i.toInt())))
+            }
+            return slot
+        }
+        // 非repeat模式
+        for ((i, element) in expr.elements.withIndex()) {
+            val value = lowerScalar(element) ?: throw IrUnsupported("unit value in array literal")
+            if (builder.current.terminator != null) return null
+            writeValue(type.element, value, builder.indexPtr(type, slot, IrIntConst(i)))
         }
         return slot
     }

@@ -100,17 +100,28 @@ class IrBuilder(private val function: IrFunction) {
         emit(IrInstr("store", type = type, operands = listOf(value, ptr)))
     }
 
-    /** 结构体字段地址：`getelementptr inbounds %rx$S, ptr %base, i32 0, i32 index`。 */
-    fun fieldPtr(struct: StructType, base: IrValue, index: Int, fieldType: Type): IrTemp {
-        val result = temp(RefType(false, fieldType))
+    /**
+     * GEP 统一表示：`getelementptr inbounds <类型>, ptr %base, i32 0, i32 <index>`。
+     * 第一个下标 0 表示「顺着指针本身走」，第二个才是字段/元素下标。
+     */
+    private fun gep(type: Type, base: IrValue, index: IrValue, resultType: Type): IrTemp {
+        val result = temp(RefType(false, resultType))
         emit(
             IrInstr(
-                "gep", result = result, type = struct, operands = listOf(base),
-                attrs = listOf("i32 0", "i32 $index"),
+                "gep", result = result, type = type,
+                operands = listOf(base, IrIntConst(0), index),
             )
         )
         return result
     }
+
+    /** 结构体字段地址：`getelementptr inbounds %rx$S, ptr %base, i32 0, i32 index`。 */
+    fun fieldPtr(struct: StructType, base: IrValue, index: Int, fieldType: Type): IrTemp =
+        gep(struct, base, IrIntConst(index), fieldType)
+
+    /** 数组元素地址：`getelementptr inbounds [N x T], ptr %arr, i32 0, i32 %i`。 */
+    fun indexPtr(array: ArrayType, base: IrValue, index: IrValue): IrTemp =
+        gep(array, base, index, array.element)
 
     fun binary(op: String, type: Type, left: IrValue, right: IrValue, attrs: List<String> = emptyList()): IrTemp {
         val result = temp(if (op == "icmp") BoolType else type)
@@ -244,7 +255,7 @@ class IrPrinter {
             "load" -> "  ${result}load $type, ${operand(i.operands[0])}"
             "store" -> "  store $type ${bare(i.operands[0])}, ${operand(i.operands[1])}"
             "zext" -> "  ${result}zext $type ${bare(i.operands[0])} to ${i.attrs[0]}"
-            "gep" -> "  ${result}getelementptr inbounds $type, ${operand(i.operands[0])}, ${i.attrs.joinToString(", ")}"
+            "gep" -> "  ${result}getelementptr inbounds $type, ${i.operands.joinToString(", ") { operand(it) }}"
             "call" -> call(i)
             else -> "  $result${i.op}${attrs(i)} ${type?.let { "$it " } ?: ""}" +
                 i.operands.joinToString(", ") { bare(it) }
