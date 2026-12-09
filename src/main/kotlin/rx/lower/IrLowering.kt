@@ -285,6 +285,7 @@ private class ScalarLowering(
         is UnitLitNode -> null
         is PathExprNode -> path(expr)
         is FieldExprNode -> field(expr)
+        is IndexExprNode -> indexValue(expr)
         is StructLitNode -> structLit(expr)
         is ArrayLitNode -> arrayLit(expr)
         is MethodCallExprNode -> methodCall(expr)
@@ -340,6 +341,12 @@ private class ScalarLowering(
 
     /** `s.x`：字段是 place，先算地址；标量字段 load，结构体字段返回地址。 */
     private fun field(expr: FieldExprNode): IrValue? {
+        val address = lowerPlace(expr) ?: return null
+        return readValue(model.typeOf(expr), address)
+    }
+
+    /** `a[i]` 当右值：先算元素地址，再读（标量 load；数组元素这类聚合返回地址）。 */
+    private fun indexValue(expr: IndexExprNode): IrValue? {
         val address = lowerPlace(expr) ?: return null
         return readValue(model.typeOf(expr), address)
     }
@@ -510,47 +517,62 @@ private class ScalarLowering(
     private fun reference(expr: ReferenceExprNode): IrValue? = lowerPlace(expr.operand)
 
     /**
-     * place（左值）→ 地址。语义阶段已经把 place 算成「root + projections」：
-     *   root.Local        → 变量自己的 alloca 槽就是地址；
-     *   root.Temporary    → 值表达式没有现成存储，先物化到临时槽；
-     *   DerefRef/DerefBox → 当前地址里存着下一个地址，load 出来继续走。
-     * 我们只是照着这条路翻译，不需要再解析名字。
+     * place（左值）→ 地址。沿 AST 递归，而不是照搬语义的 PlaceInfo：
+     * PlaceInfo 只记了「这里有一个下标投影」，没留下下标表达式，而算地址必须把下标真的求值出来。
+     *   Path   → 局部变量/形参的存储；
+     *   Field  → 递归 receiver，剥掉外层引用/Box，再 gep 到字段；
+     *   Index  → 递归 receiver，剥引用/Box，求值下标，再 gep 到元素；
+     *   *e     → 递归 operand，load 出指针；
+     *   其它   → 求值一次物化到临时槽（对应 PlaceInfo 的 Temporary 根）。
      */
-    private fun lowerPlace(expr: ExprNode): IrValue? {
-        val place = model.placeOf(expr)
-            ?: throw IrUnsupported("place ${expr::class.simpleName} has no PlaceInfo")
-        var type: Type
-        var address: IrValue
-        when (val root = place.root) {
-            is PlaceRoot.Local -> {
-                type = root.symbol.type
-                address = slots.getValue(root.symbol)
-            }
-            is PlaceRoot.Temporary -> {
-                type = model.typeOf(root.expr)
-                address = materialize(root.expr) ?: return null
+    private fun lowerPlace(expr: ExprNode): IrValue? = when (expr) {
+        is PathExprNode -> when (val binding = model.bindingOf(expr)) {
+            is PathBinding.LocalValue -> slots.getValue(binding.symbol)
+            else -> throw IrUnsupported("path ${binding::class.simpleName} is not a place")
+        }
+        is FieldExprNode -> {
+            val base = lowerPlace(expr.receiver) ?: return null
+            val (address, container) = stripToContainer(base, model.typeOf(expr.receiver))
+            // Field 投影一定排在 place 链末尾，语义已经算好了 owner 和声明顺序下标。
+            val projection = model.placeOf(expr)!!.projections.last() as Projection.Field
+            val fieldType = model.layoutOf(projection.owner).fields[projection.index].type
+            builder.fieldPtr(container as StructType, address, projection.index, fieldType)
+        }
+        is IndexExprNode -> {
+            val base = lowerPlace(expr.receiver) ?: return null
+            val (address, container) = stripToContainer(base, model.typeOf(expr.receiver))
+            val index = lowerScalar(expr.index) ?: throw IrUnsupported("unit array index")
+            if (builder.current.terminator != null) return null
+            when (container) {
+                is ArrayType -> builder.indexPtr(container, address, index)
+                else -> throw IrUnsupported("indexing ${container::class.simpleName} is not implemented yet")
             }
         }
-        for (projection in place.projections) {
-            when (projection) {
-                is Projection.DerefRef -> { // p 的槽里存着被指对象的地址
-                    address = builder.load(type, address) // 一步步按照projection取出来
-                    type = (type as RefType).inner
+        is UnaryExprNode -> {
+            if (expr.op != UnOp.DEREF) throw IrUnsupported("unary ${expr.op.name} is not a place")
+            val address = lowerPlace(expr.operand) ?: return null
+            builder.load(model.typeOf(expr.operand), address) // 槽里存着指针，load 出来就是下一站地址
+        }
+        else -> materialize(expr) // 字面量/调用/if 等 rvalue 当 place：求值一次放进临时槽
+    }
+
+    /** 字段/下标的容器可能隔着引用/Box（`r.field`、`&arr[0]` 会自动解引用），逐层 load 到底。 */
+    private fun stripToContainer(address: IrValue, type: Type): Pair<IrValue, Type> {
+        var currentAddress = address
+        var currentType = type
+        while (true) {
+            when (currentType) {
+                is RefType -> {
+                    currentAddress = builder.load(currentType, currentAddress)
+                    currentType = currentType.inner
                 }
-                is Projection.DerefBox -> { // Box 在 IR 里也是 ptr，解一层同理
-                    address = builder.load(type, address)
-                    type = (type as BoxType).element
+                is BoxType -> {
+                    currentAddress = builder.load(currentType, currentAddress)
+                    currentType = currentType.element
                 }
-                is Projection.Field -> { // 结构体字段：gep 到字段的地址
-                    val struct = type as StructType
-                    val fieldType = model.layoutOf(projection.owner).fields[projection.index].type
-                    address = builder.fieldPtr(struct, address, projection.index, fieldType)
-                    type = fieldType
-                }
-                else -> throw IrUnsupported("projection ${projection::class.simpleName} is not implemented yet")
+                else -> return currentAddress to currentType
             }
         }
-        return address
     }
 
     /** 把值表达式求值一次写进临时槽，返回槽地址（`&mut 3`、`*f()` 这类写法需要）。 */
@@ -652,6 +674,13 @@ private class ScalarLowering(
             values += callArguments(expr.args) ?: return null
             emitCall(callee.mangledName, values, target.signature.returnType)
         }
+        // `.len()`：长度就在数组类型里，编译期常量；但 receiver 的副作用依旧要求值。
+        is MethodTarget.ArrayLen -> {
+            lowerScalar(expr.receiver)
+            if (builder.current.terminator != null) return null
+            val array = stripRefTypes(model.typeOf(expr.receiver)) as ArrayType
+            IrIntConst(array.length.toInt(), model.typeOf(expr))
+        }
         else -> throw IrUnsupported("method target ${target::class.simpleName} is not implemented yet")
     }
 
@@ -733,6 +762,13 @@ private class ScalarLowering(
 
     // 能开槽的类型：标量 + 聚合。
     private fun isStorable(type: Type) = isScalar(type) || isAggregate(type)
+
+    /** 只看类型地剥掉外层引用/Box（`.len()` 算长度不需要真的 load）。 */
+    private fun stripRefTypes(type: Type): Type = when (type) {
+        is RefType -> stripRefTypes(type.inner)
+        is BoxType -> stripRefTypes(type.element)
+        else -> type
+    }
 
     private fun alignOf(type: Type): Int = when (type) {
         BoolType -> 1

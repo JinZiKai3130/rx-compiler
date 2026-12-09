@@ -5,7 +5,7 @@
 > Phase 2（`if`/`while`/`loop`/`break`/`continue`/`&&`/`||`）与 Phase 3 之一（`place`/`&`/`*`）、
 > 之二（struct 类型/字面量/字段）、之三（方法/UFCS）已通过 `llvm-as`（2026-12-07）；
 > Phase 4 之一（聚合 ABI：按值参数/sret 返回/按值 self）已通过 `llvm-as`（2026-12-08）；
-> Phase 4 之二 Round A（数组字面量：列表 + `[x; N]` 重复）已通过 `llvm-as`（2026-12-09）；
+> Phase 4 之二（数组：字面量、下标读写、`lowerPlace` 递归、`.len()`）已通过 `llvm-as`（2026-12-09）；
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -731,9 +731,16 @@ Phase 4，明确退出码 3。
 `writeValue`；重复形式 `[x; N]` 只求值 `x` 一次，同一个值重复写 N 份（N 取
 `model.typeOf(lit) as ArrayType` 的 length；元素是聚合时每次整块 load/store）。
 数组作为聚合，`[x; N]`、嵌套数组、struct 数组字段、数组复制都直接复用 `writeValue`。
-新增 `dev/ir-tests/arr/` 5 条（a1 列表+sret、a2 重复只求值一次、a3 嵌套、a4 struct 字段、
-a5 Copy struct 重复），全套 42/42 `llvm-as` PASS。下一步 Round B：`lowerPlace` 递归重构 +
-下标读写 + `.len()`。
+新增 `dev/ir-tests/arr/` a1–a5。Round B：`lowerPlace` 从「照抄 PlaceInfo」改成沿 AST 递归
+（`Path` → slots；`Field`/`Index` → 递归 receiver → `stripToContainer` 剥掉外层引用/Box →
+`fieldPtr`/`indexPtr`；`*e` → 递归 + `load ptr`；其它 → `materialize` 临时槽）。原因是
+`Projection.ArrayIndex` 不带下标表达式，算地址必须真的求值下标。接收者的自动解引用照抄语义的
+`containerPlace`（`r.field`、`&arr[0]`）。新增 `indexValue()`（下标右值 = lowerPlace +
+readValue）、`MethodTarget.ArrayLen → IrIntConst(length)`（receiver 仍求值保证副作用，
+`.len()` 零指令）。新增 b1–b7（读写、变量下标+复合赋值、`.len()`、按值数组参数+sret、
+嵌套下标、临时数组下标、`&mut s.a[i]`、struct 数组元素字段）。全套 49/49 `llvm-as` PASS。
+官方 `arrays` 现在只卡在 `Box::new`（Phase 5）。下一步 Phase 4 之三：引用调整
+（operator/实参/返回处的 `&T→T` 等）。
 
 ### Phase 5：Box、Vec、derive（M4）
 
