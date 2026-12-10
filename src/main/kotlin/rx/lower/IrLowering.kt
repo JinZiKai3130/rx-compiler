@@ -47,6 +47,13 @@ class IrLowering(private val model: SemanticModel) {
             listOf(IrParam("", PTR), IrParam("", I32Type)),
             isDefinition = false,
         )
+        // Vec.remove 移位用：memmove 处理重叠区域（dst 在 src 前面）。
+        module.declarations += IrFunction(
+            RuntimeNames.MEMMOVE,
+            null,
+            listOf(IrParam("", PTR), IrParam("", PTR), IrParam("", I32Type)),
+            isDefinition = false,
+        )
 
         // Vec 的 push 按元素类型单态化，生成一次、调用多处（名字 → 函数）。
         val helpers = mutableMapOf<String, IrFunction>()
@@ -763,13 +770,41 @@ private class ScalarLowering(
     private fun containerCall(expr: CallExprNode, target: CallTarget.BuiltinContainer): IrValue? {
         val container = target.containerType
         if (container is VecType) {
-            if (target.method != "new") throw IrUnsupported("Vec method '${target.method}' is not implemented yet")
-            // Vec::<T>::new()：头部三字清零（data=null、len=0、cap=0），表达式值是槽地址。
-            val slot = builder.alloca(container, alignOf(container))
-            builder.store(PTR, IrNull, builder.vecFieldPtr(container, slot, 0, PTR))
-            builder.store(I32Type, IrIntConst(0), builder.vecFieldPtr(container, slot, 1, I32Type))
-            builder.store(I32Type, IrIntConst(0), builder.vecFieldPtr(container, slot, 2, I32Type))
-            return slot
+            return when (target.method) {
+                "new" -> {
+                    // Vec::<T>::new()：头部三字清零（data=null、len=0、cap=0），表达式值是槽地址。
+                    val slot = builder.alloca(container, alignOf(container))
+                    builder.store(PTR, IrNull, builder.vecFieldPtr(container, slot, 0, PTR))
+                    builder.store(I32Type, IrIntConst(0), builder.vecFieldPtr(container, slot, 1, I32Type))
+                    builder.store(I32Type, IrIntConst(0), builder.vecFieldPtr(container, slot, 2, I32Type))
+                    slot
+                }
+                // UFCS：Vec::<T>::remove(&mut v, i)
+                "remove" -> {
+                    val self = lowerChecked(expr.args[0]) ?: throw IrUnsupported("unit value in Vec::remove")
+                    if (builder.current.terminator != null) return null
+                    val index = lowerChecked(expr.args[1]) ?: throw IrUnsupported("unit value in Vec::remove")
+                    if (builder.current.terminator != null) return null
+                    callVecRemove(container, self, index)
+                }
+                // UFCS：Vec::<T>::len(&v) / is_empty(&v)
+                "len", "is_empty" -> {
+                    val self = lowerChecked(expr.args[0]) ?: throw IrUnsupported("unit value in Vec::${target.method}")
+                    if (builder.current.terminator != null) return null
+                    vecLength(container, self, target.method == "is_empty")
+                }
+                // UFCS：Vec::<T>::push(&mut v, x)
+                "push" -> {
+                    val self = lowerChecked(expr.args[0]) ?: throw IrUnsupported("unit value in Vec::push")
+                    if (builder.current.terminator != null) return null
+                    val value = lowerChecked(expr.args[1]) ?: throw IrUnsupported("unit value in Vec::push")
+                    if (builder.current.terminator != null) return null
+                    val arg = if (isAggregate(container.element)) copyAggregate(container.element, value) else value
+                    builder.call(IrGlobalRef(vecPushHelper(container, helpers).name), listOf(self, arg), UnitType)
+                    null
+                }
+                else -> throw IrUnsupported("Vec method '${target.method}' is not implemented yet")
+            }
         }
         val box = container as? BoxType
             ?: throw IrUnsupported("container $container is not implemented yet")
@@ -796,14 +831,7 @@ private class ScalarLowering(
         if (vec != null) {
             val self = selfArgument(expr.receiver, target.signature, target.adjustment) ?: return null
             return when (target.method) {
-                // 头部第 1 个字段是 len；load 类型直接用表达式类型（usize 也是 i32）。
-                "len" -> builder.load(useType(expr), builder.vecFieldPtr(vec, self, 1, I32Type))
-                "is_empty" -> builder.binary(
-                    "icmp", I32Type,
-                    builder.load(I32Type, builder.vecFieldPtr(vec, self, 1, I32Type)),
-                    IrIntConst(0),
-                    listOf("eq"),
-                )
+                "len", "is_empty" -> vecLength(vec, self, target.method == "is_empty")
                 "push" -> {
                     // push 的主体在单态化辅助函数里，调用点只发一条 call。
                     val value = lowerChecked(expr.args[0]) ?: throw IrUnsupported("unit value in Vec::push")
@@ -811,6 +839,11 @@ private class ScalarLowering(
                     val arg = if (isAggregate(vec.element)) copyAggregate(vec.element, value) else value
                     builder.call(IrGlobalRef(vecPushHelper(vec, helpers).name), listOf(self, arg), UnitType)
                     null
+                }
+                "remove" -> {
+                    val index = lowerChecked(expr.args[0]) ?: throw IrUnsupported("unit value in Vec::remove")
+                    if (builder.current.terminator != null) return null
+                    callVecRemove(vec, self, index)
                 }
                 else -> throw IrUnsupported("Vec.${target.method} is not implemented yet")
             }
@@ -881,6 +914,74 @@ private class ScalarLowering(
         val newLen = hb.binary("add", I32Type, len, IrIntConst(1))
         hb.store(I32Type, newLen, lenPtr)
         hb.ret()
+        helpers[name] = fn
+        return fn
+    }
+
+    /** remove 的返回：标量直接 call；聚合按 sret 约定分配结果槽并作为最后一个参数。 */
+    private fun callVecRemove(vec: VecType, self: IrValue, index: IrValue): IrValue? {
+        val helper = vecRemoveHelper(vec, helpers)
+        return if (isAggregate(vec.element)) {
+            val slot = builder.alloca(vec.element, alignOf(vec.element))
+            builder.call(IrGlobalRef(helper.name), listOf(self, index, slot), UnitType)
+            slot
+        } else {
+            builder.call(IrGlobalRef(helper.name), listOf(self, index), vec.element)
+        }
+    }
+
+    /** 头部字段 1 就是 len（usize 在 RV32 上也是 i32）；is_empty 再加一句 icmp。 */
+    private fun vecLength(vec: VecType, self: IrValue, isEmpty: Boolean): IrValue {
+        val len = builder.load(I32Type, builder.vecFieldPtr(vec, self, 1, I32Type))
+        return if (isEmpty) builder.binary("icmp", I32Type, len, IrIntConst(0), listOf("eq")) else len
+    }
+
+    /**
+     * 生成单态化的 `rx$Vec$<T>$remove(ptr %v, i32 %idx[, ptr %sret])`。
+     * 步骤：先把要返回的元素读出来（聚合写进 sret），再 memmove 左移后面的元素，
+     * 最后 len -= 1。删除最后一个元素时移位长度为 0，用一句 icmp 跳过 memmove，
+     * 避免把“末尾后一个位置”交给 libc 做区域检查。
+     */
+    private fun vecRemoveHelper(vec: VecType, helpers: MutableMap<String, IrFunction>): IrFunction {
+        val name = "rx\$Vec\$${typeName(vec.element)}\$remove"
+        helpers[name]?.let { return it }
+        val element = vec.element
+        val sret = isAggregate(element)
+        val params = mutableListOf(IrParam("p0", PTR), IrParam("p1", I32Type))
+        if (sret) params += IrParam(SRET, PTR)
+        val fn = IrFunction(name, if (sret) null else element, params)
+        val hb = IrBuilder(fn)
+        val header = IrParamRef("p0", PTR)
+        val index = IrParamRef("p1", I32Type)
+        val lenPtr = hb.vecFieldPtr(vec, header, 1, I32Type)
+        val data = hb.load(PTR, hb.vecFieldPtr(vec, header, 0, PTR))
+
+        // 先保存返回值：移位会覆盖这个槽。
+        val slot = hb.elemPtr(element, data, index)
+        val result = if (sret) {
+            hb.store(element, hb.load(element, slot), IrParamRef(SRET, PTR))
+            null
+        } else {
+            hb.load(element, slot)
+        }
+        val len = hb.load(I32Type, lenPtr)
+        val next = hb.binary("add", I32Type, index, IrIntConst(1))
+        val rest = hb.binary("sub", I32Type, len, next) // index 后面的元素个数
+        val bytes = hb.binary("mul", I32Type, rest, IrIntConst(sizeOf(element)))
+        val dst = hb.elemPtr(element, data, index)
+        val src = hb.elemPtr(element, data, next)
+        val noShift = hb.binary("icmp", I32Type, bytes, IrIntConst(0), listOf("eq"))
+        val move = hb.createBlock("move")
+        val done = hb.createBlock("done")
+        hb.condBr(noShift, done.label, move.label)
+
+        hb.switchTo(move)
+        hb.call(IrGlobalRef(RuntimeNames.MEMMOVE), listOf(dst, src, bytes), UnitType)
+        hb.br(done.label)
+
+        hb.switchTo(done)
+        hb.store(I32Type, hb.binary("sub", I32Type, len, IrIntConst(1)), lenPtr)
+        if (result != null) hb.ret(result) else hb.ret()
         helpers[name] = fn
         return fn
     }

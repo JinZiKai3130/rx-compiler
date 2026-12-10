@@ -8,7 +8,7 @@
 > Phase 4 之二（数组：字面量、下标读写、`lowerPlace` 递归、`.len()`）与
 > 之三（引用调整：`adjustmentOf` 执行、引用比较逐层解引用）已通过 `llvm-as`（2026-12-09）；
 > Phase 5 之一（Box：`Box::new`、深拷贝 `Box::clone`、嵌套解引用）已通过 `llvm-as`（2026-12-09）；
-> Phase 5 之二（Vec：命名类型、`new`/`len`/`is_empty`、下标读写、单态化 `push`）已通过 `llvm-as`（2026-12-10）；
+> Phase 5 之二（Vec：命名类型、`new`/`len`/`is_empty`、下标读写、单态化 `push`/`remove`、UFCS）已通过 `llvm-as`（2026-12-10）；
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -839,6 +839,18 @@ Vec 字段+sret 返回、嵌套 `Vec<Vec<i32>>` 命名），全套 65/65 PASS。
 DerivedClone ×4、CloneFallback ×1、Vec.clone ×1、结构体 `==`（derive PartialEq）×1。
 
 下一步：derive（`DerivedClone` / `CloneFallback` / `partial_eq`）或 `Vec.remove`。
+
+**Phase 5 之二续（`Vec.remove` + UFCS）：** remove 同样生成单态化辅助函数
+`rx$Vec$<T>$remove(ptr %v, i32 %idx[, ptr %sret])`：先把要返回的元素读出来（聚合写进 sret），
+再 `memmove(data+i*size, data+(i+1)*size, (len-i-1)*size)` 左移，最后 `len-1`。删除最后一个元素
+时移位为 0 字节，用 `icmp eq 0` 跳过 memmove（避免把末尾后一位置交给 libc 做区域检查）。
+`RuntimeNames` 新增 `MEMMOVE`，模块 `declare void @memmove(ptr, ptr, i32)`。同时补齐 UFCS 形式
+（`Vec::<T>::len/is_empty/push/remove(&v, ...)`）：`containerCall` 的 VecType 分支按 method 分派。
+新测试 `vec/h1–h4`（删中间/删到空/struct 元素 sret/UFCS remove 跨增长边界），全套 72/72 PASS。
+官方 codegen **48→53/60**；剩余 7 条全是 derive/clone：DerivedClone ×3、Vec.clone ×2、
+CloneFallback ×1、结构体 `==`（derive PartialEq）×1。
+
+下一步：derive（生成 `rx$S$__derive$clone` / `partial_eq` 函数），最后 Vec.clone。
 
 ### Phase 6：全量语料与边界（M5）
 
