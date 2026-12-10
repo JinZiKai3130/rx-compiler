@@ -54,6 +54,13 @@ class IrLowering(private val model: SemanticModel) {
             listOf(IrParam("", PTR), IrParam("", PTR), IrParam("", I32Type)),
             isDefinition = false,
         )
+        // Vec 元素可以位拷贝时（Copy 元素）clone 用 memcpy。
+        module.declarations += IrFunction(
+            RuntimeNames.MEMCPY,
+            PTR,
+            listOf(IrParam("", PTR), IrParam("", PTR), IrParam("", I32Type)),
+            isDefinition = false,
+        )
 
         // Vec 的 push 按元素类型单态化，生成一次、调用多处（名字 → 函数）。
         val helpers = mutableMapOf<String, IrFunction>()
@@ -490,7 +497,7 @@ private class ScalarLowering(
     /**
      * 相等/排序的引用规则：语义在这里**不**记 adjustment（`&a < &mut b` 直接比较被指值），
      * 但 IR 必须真的解引用：`&a` → load i32；`&&a` → load ptr 再 load i32。
-     * 剥完全部引用层后必须是标量；聚合引用比较等 Phase 5 的 derive(PartialEq)。
+     * 标量用 icmp；聚合（struct/数组/Vec/Box）走 emitEq 的结构相等。
      */
     private fun comparison(expr: BinaryExprNode): IrValue? {
         val left = lowerScalar(expr.left) ?: throw IrUnsupported("unit operand in comparison")
@@ -499,10 +506,15 @@ private class ScalarLowering(
         if (builder.current.terminator != null) return null
         val (leftValue, type) = derefForCompare(left, model.typeOf(expr.left))
         val (rightValue, _) = derefForCompare(right, model.typeOf(expr.right))
-        return binaryOp(expr.op, type, leftValue, rightValue)
+        if (isScalar(type)) return binaryOp(expr.op, type, leftValue, rightValue)
+        if (expr.op != BinOp.EQ && expr.op != BinOp.NE) throw IrUnsupported("ordering on aggregate $type")
+        // 聚合只可能是 == / !=；!= 把相等结果翻转一下。
+        val equal = emitEq(type, leftValue, rightValue)
+        return if (expr.op == BinOp.EQ) equal
+        else builder.binary("xor", BoolType, equal, IrBoolConst(true))
     }
 
-    /** 逐层 load 掉引用，返回真正参与比较的标量值和它的类型。 */
+    /** 逐层 load 掉引用，返回真正参与比较的值和它的类型。 */
     private fun derefForCompare(value: IrValue, type: Type): Pair<IrValue, Type> {
         var currentValue = value
         var currentType = type
@@ -511,10 +523,105 @@ private class ScalarLowering(
             currentValue = builder.load(inner, currentValue) // 存储里放的是 inner，不是引用本身
             currentType = inner
         }
-        if (!isScalar(currentType)) {
-            throw IrUnsupported("comparing ${currentType::class.simpleName} needs derive(PartialEq) (Phase 5)")
-        }
         return currentValue to currentType
+    }
+
+    /**
+     * 结构相等（`==` 的聚合版）：
+     *   struct → 调用生成的 `rx$Eq$S(ptr, ptr) -> i1`（递归类型靠函数调用终止）；
+     *   Box → 比内容；数组 → 逐元素 `and`；Vec → 先比 len 再循环；标量 → `icmp eq`。
+     */
+    private fun emitEq(type: Type, left: IrValue, right: IrValue, hb: IrBuilder = builder): IrValue = when (type) {
+        is RefType -> eqAt(type.inner, left, right, hb) // 引用比被指对象
+        is BoxType -> eqAt(type.element, left, right, hb) // Box 比盒中内容
+        is StructType -> hb.call(
+            IrGlobalRef(structEqHelper(type).name), listOf(left, right), BoolType,
+        )!!
+        is ArrayType -> {
+            var result: IrValue = IrBoolConst(true)
+            for (i in 0 until type.length) {
+                val index = IrIntConst(i.toInt())
+                result = hb.binary(
+                    "and", BoolType, result,
+                    eqAt(type.element, hb.indexPtr(type, left, index), hb.indexPtr(type, right, index), hb),
+                )
+            }
+            result
+        }
+        is VecType -> emitEqVec(type, left, right, hb)
+        else -> hb.binary("icmp", type, left, right, listOf("eq")) // 整数 / bool
+    }
+
+    /** 从两个「存储地址」出发比较：标量先 load，聚合直接用地址（load 必须发到 hb 上）。 */
+    private fun eqAt(type: Type, leftAddress: IrValue, rightAddress: IrValue, hb: IrBuilder = builder): IrValue =
+        emitEq(
+            type,
+            if (isAggregate(type)) leftAddress else hb.load(type, leftAddress),
+            if (isAggregate(type)) rightAddress else hb.load(type, rightAddress),
+            hb,
+        )
+
+    /** 生成 `rx$Eq$S(ptr %a, ptr %b) -> i1`：逐字段 and。先注册再生成体，递归时直接复用。 */
+    private fun structEqHelper(type: StructType): IrFunction {
+        val name = "rx\$Eq\$${type.name}"
+        helpers[name]?.let { return it }
+        val fn = IrFunction(name, BoolType, listOf(IrParam("p0", PTR), IrParam("p1", PTR)))
+        helpers[name] = fn
+        val hb = IrBuilder(fn)
+        val left = IrParamRef("p0", PTR)
+        val right = IrParamRef("p1", PTR)
+        val layout = model.structs.first { it.symbol.name == type.name }.layout!!
+        var result: IrValue = IrBoolConst(true)
+        for (field in layout.fields) {
+            result = hb.binary(
+                "and", BoolType, result,
+                eqAt(
+                    field.type,
+                    hb.fieldPtr(type, left, field.index, field.type),
+                    hb.fieldPtr(type, right, field.index, field.type),
+                    hb,
+                ),
+            )
+        }
+        hb.ret(result)
+        return fn
+    }
+
+    /** Vec 相等：先比 len，再循环逐元素比较（用 ok 槽累加，不用 phi）。 */
+    private fun emitEqVec(vec: VecType, left: IrValue, right: IrValue, hb: IrBuilder = builder): IrValue {
+        val lenA = hb.load(I32Type, hb.vecFieldPtr(vec, left, 1, I32Type))
+        val lenB = hb.load(I32Type, hb.vecFieldPtr(vec, right, 1, I32Type))
+        val sameLen = hb.binary("icmp", I32Type, lenA, lenB, listOf("eq"))
+        val okSlot = hb.alloca(BoolType, 1)
+        hb.store(BoolType, IrBoolConst(true), okSlot)
+        val iSlot = hb.alloca(I32Type, 4)
+        hb.store(I32Type, IrIntConst(0), iSlot)
+        val leftData = hb.load(PTR, hb.vecFieldPtr(vec, left, 0, PTR))
+        val rightData = hb.load(PTR, hb.vecFieldPtr(vec, right, 0, PTR))
+        val cond = hb.createBlock("eq.cond")
+        val body = hb.createBlock("eq.body")
+        val end = hb.createBlock("eq.end")
+        hb.br(cond.label)
+
+        hb.switchTo(cond)
+        val i = hb.load(I32Type, iSlot)
+        val more = hb.binary("icmp", I32Type, i, lenA, listOf("slt"))
+        hb.condBr(more, body.label, end.label)
+
+        hb.switchTo(body)
+        val equal = eqAt(
+            vec.element,
+            hb.elemPtr(vec.element, leftData, i),
+            hb.elemPtr(vec.element, rightData, i),
+            hb,
+        )
+        val ok = hb.load(BoolType, okSlot)
+        hb.store(BoolType, hb.binary("and", BoolType, ok, equal), okSlot)
+        hb.store(I32Type, hb.binary("add", I32Type, i, IrIntConst(1)), iSlot)
+        hb.br(cond.label)
+
+        hb.switchTo(end)
+        return hb.binary("and", BoolType, sameLen, hb.load(BoolType, okSlot))
     }
 
     /** `&&`/`||`：短路 = 控制流。分支前先 store 短路答案，右侧求值完再覆盖。 */
@@ -759,7 +866,12 @@ private class ScalarLowering(
         is CallTarget.AssociatedFunction -> directCall(model.functionOf(target.symbol.node), target.signature, expr.args)
         is CallTarget.BuiltinFunction -> builtin(target.symbol.name, expr)
         is CallTarget.BuiltinContainer -> containerCall(expr, target)
-        else -> throw IrUnsupported("call target ${target::class.simpleName} is not implemented yet")
+        // `S::clone(&x)`：实参就是 &S，返回值按聚合约定是一块新存储的地址。
+        is CallTarget.DerivedClone -> {
+            val source = lowerChecked(expr.args[0]) ?: throw IrUnsupported("unit value in clone")
+            if (builder.current.terminator != null) return null
+            cloneStruct(target.owner, source)
+        }
     }
 
     /**
@@ -803,6 +915,14 @@ private class ScalarLowering(
                     builder.call(IrGlobalRef(vecPushHelper(container, helpers).name), listOf(self, arg), UnitType)
                     null
                 }
+                // UFCS：Vec::<T>::clone(&v)
+                "clone" -> {
+                    val self = lowerChecked(expr.args[0]) ?: throw IrUnsupported("unit value in Vec::clone")
+                    if (builder.current.terminator != null) return null
+                    val slot = builder.alloca(container, alignOf(container))
+                    emitClone(container, slot, self)
+                    slot
+                }
                 else -> throw IrUnsupported("Vec method '${target.method}' is not implemented yet")
             }
         }
@@ -845,6 +965,11 @@ private class ScalarLowering(
                     if (builder.current.terminator != null) return null
                     callVecRemove(vec, self, index)
                 }
+                "clone" -> {
+                    val slot = builder.alloca(vec, alignOf(vec))
+                    emitClone(vec, slot, self)
+                    slot
+                }
                 else -> throw IrUnsupported("Vec.${target.method} is not implemented yet")
             }
         }
@@ -865,8 +990,16 @@ private class ScalarLowering(
             listOf(IrIntConst(sizeOf(box.element))),
             box,
         )!!
-        cloneInto(box.element, handle, heap)
+        emitClone(box.element, heap, handle)
         return heap
+    }
+
+    /** 按 derive(Clone/Copy) 的计划复制一个 struct：新槽 + 深拷贝字段，返回值 = 槽地址。 */
+    private fun cloneStruct(owner: StructSymbol, source: IrValue): IrValue {
+        val type = StructType(owner.name, owner.node)
+        val slot = builder.alloca(type, alignOf(type))
+        emitClone(type, slot, source)
+        return slot
     }
 
     /**
@@ -987,41 +1120,100 @@ private class ScalarLowering(
     }
 
     /**
-     * 把 src 指向的存储**深拷贝**到 dst 指向的存储：
-     * 标量/引用直接 load+store；Box 分配新堆块递归；struct/数组逐成员下沉。
+     * 深拷贝（内联展开 + 递归类型降级为函数调用）：把 src 指向的存储写到 dst。
+     *   Copy 类型（标量/共享引用/数组/derive(Copy) 的 struct）→ 整块 load+store；
+     *   struct → 调用生成的 `rx$Clone$S(ptr dst, ptr src)`（递归类型靠它终止）；
+     *   Box<T> → 新 malloc + 递归内容；数组 → 按长度展开；
+     *   Vec<T> → malloc(len*size)，Copy 元素用 memcpy，否则运行时循环逐元素深拷贝。
      * 规范允许泄漏，旧堆块不 free。
      */
-    private fun cloneInto(type: Type, src: IrValue, dst: IrValue) {
+    private fun emitClone(type: Type, dst: IrValue, src: IrValue, hb: IrBuilder = builder) {
+        if (isCopy(type)) {
+            hb.store(type, hb.load(type, src), dst)
+            return
+        }
         when (type) {
+            is StructType -> hb.call(IrGlobalRef(structCloneHelper(type).name), listOf(dst, src), UnitType)
             is BoxType -> {
-                val handle = builder.load(type, src)
-                val heap = builder.call(
+                val heap = hb.call(
                     IrGlobalRef(RuntimeNames.MALLOC),
                     listOf(IrIntConst(sizeOf(type.element))),
                     type,
                 )!!
-                cloneInto(type.element, handle, heap)
-                builder.store(type, heap, dst)
+                emitClone(type.element, heap, hb.load(type, src), hb)
+                hb.store(type, heap, dst)
             }
-            is StructType -> {
-                val layout = model.structs.first { it.symbol.name == type.name }.layout!!
-                for (field in layout.fields) {
-                    cloneInto(
-                        field.type,
-                        builder.fieldPtr(type, src, field.index, field.type),
-                        builder.fieldPtr(type, dst, field.index, field.type),
-                    )
-                }
+            is ArrayType -> for (i in 0 until type.length) {
+                val index = IrIntConst(i.toInt())
+                emitClone(type.element, hb.indexPtr(type, dst, index), hb.indexPtr(type, src, index), hb)
             }
-            is ArrayType -> {
-                for (i in 0 until type.length) {
-                    val index = IrIntConst(i.toInt())
-                    cloneInto(type.element, builder.indexPtr(type, src, index), builder.indexPtr(type, dst, index))
-                }
-            }
-            is VecType -> throw IrUnsupported("cloning Vec is not implemented yet")
-            else -> builder.store(type, builder.load(type, src), dst) // 标量/引用
+            is VecType -> emitCloneVec(type, dst, src, hb)
+            else -> throw IrUnsupported("cloning $type is not implemented yet")
         }
+    }
+
+    /** 生成 `rx$Clone$S(ptr %dst, ptr %src)`：逐字段深拷贝。先注册再生成体，递归时直接调用。 */
+    private fun structCloneHelper(type: StructType): IrFunction {
+        val name = "rx\$Clone\$${type.name}"
+        helpers[name]?.let { return it }
+        val fn = IrFunction(name, null, listOf(IrParam("dst", PTR), IrParam("src", PTR)))
+        helpers[name] = fn
+        val hb = IrBuilder(fn)
+        val dst = IrParamRef("dst", PTR)
+        val src = IrParamRef("src", PTR)
+        val layout = model.structs.first { it.symbol.name == type.name }.layout!!
+        for (field in layout.fields) {
+            emitClone(
+                field.type,
+                hb.fieldPtr(type, dst, field.index, field.type),
+                hb.fieldPtr(type, src, field.index, field.type),
+                hb,
+            )
+        }
+        hb.ret()
+        return fn
+    }
+
+    /** Vec 深拷贝：Copy 元素一个 memcpy；其余元素用运行时循环逐元素深拷贝。空 vec 不碰堆。 */
+    private fun emitCloneVec(vec: VecType, dst: IrValue, src: IrValue, hb: IrBuilder = builder) {
+        val len = hb.load(I32Type, hb.vecFieldPtr(vec, src, 1, I32Type))
+        val bytes = hb.binary("mul", I32Type, len, IrIntConst(sizeOf(vec.element)))
+        val data = hb.call(IrGlobalRef(RuntimeNames.MALLOC), listOf(bytes), PTR)!!
+        hb.store(PTR, data, hb.vecFieldPtr(vec, dst, 0, PTR))
+        hb.store(I32Type, len, hb.vecFieldPtr(vec, dst, 1, I32Type))
+        hb.store(I32Type, len, hb.vecFieldPtr(vec, dst, 2, I32Type))
+        if (isCopy(vec.element)) {
+            // 空 vec 的 data 是 null，零字节不交给 libc（它要做区域检查）。
+            val empty = hb.binary("icmp", I32Type, bytes, IrIntConst(0), listOf("eq"))
+            val copy = hb.createBlock("clone.copy")
+            val done = hb.createBlock("clone.done")
+            hb.condBr(empty, done.label, copy.label)
+            hb.switchTo(copy)
+            hb.call(
+                IrGlobalRef(RuntimeNames.MEMCPY),
+                listOf(data, hb.load(PTR, hb.vecFieldPtr(vec, src, 0, PTR)), bytes),
+                PTR,
+            )
+            hb.br(done.label)
+            hb.switchTo(done)
+            return
+        }
+        val srcData = hb.load(PTR, hb.vecFieldPtr(vec, src, 0, PTR))
+        val iSlot = hb.alloca(I32Type, 4)
+        hb.store(I32Type, IrIntConst(0), iSlot)
+        val cond = hb.createBlock("clone.cond")
+        val body = hb.createBlock("clone.body")
+        val end = hb.createBlock("clone.end")
+        hb.br(cond.label)
+        hb.switchTo(cond)
+        val i = hb.load(I32Type, iSlot)
+        val more = hb.binary("icmp", I32Type, i, len, listOf("slt"))
+        hb.condBr(more, body.label, end.label)
+        hb.switchTo(body)
+        emitClone(vec.element, hb.elemPtr(vec.element, data, i), hb.elemPtr(vec.element, srcData, i), hb)
+        hb.store(I32Type, hb.binary("add", I32Type, i, IrIntConst(1)), iSlot)
+        hb.br(cond.label)
+        hb.switchTo(end)
     }
 
     /** 普通函数与关联函数共用的直接调用：实参从左到右求值，某个实参发散则调用不存在。 */
@@ -1073,7 +1265,19 @@ private class ScalarLowering(
             IrIntConst(array.length.toInt(), model.typeOf(expr))
         }
         is MethodTarget.Builtin -> builtinMethod(expr, target)
-        else -> throw IrUnsupported("method target ${target::class.simpleName} is not implemented yet")
+        // `x.clone()`：derive(Clone/Copy) 生成的 clone（&self，返回 S）。
+        is MethodTarget.DerivedClone -> {
+            val self = selfArgument(expr.receiver, target.signature, target.adjustment) ?: return null
+            cloneStruct(target.owner, self)
+        }
+        // 标量 / 数组 / 共享引用的 `.clone()`：只是复制值，零递归。
+        // 注意不能走 selfArgument（那是给函数调用准备 self 参数的，会多 load 一层），
+        // 这里要的就是 receiver 表达式的值：标量 load，数组整块复制。
+        is MethodTarget.CloneFallback -> {
+            val address = lowerPlace(expr.receiver) ?: return null
+            val type = target.receiverType
+            if (isAggregate(type)) copyAggregate(type, address) else builder.load(type, address)
+        }
     }
 
     /**

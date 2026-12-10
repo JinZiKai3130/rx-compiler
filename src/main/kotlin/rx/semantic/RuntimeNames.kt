@@ -35,6 +35,7 @@ internal object RuntimeNames {
     const val MALLOC = "malloc"
     const val REALLOC = "realloc"
     const val MEMMOVE = "memmove"
+    const val MEMCPY = "memcpy"
     const val FREE = "free"
 
     /** 内建 I/O 使用的格式串。 */

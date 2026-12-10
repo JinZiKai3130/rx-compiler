@@ -8,7 +8,8 @@
 > Phase 4 之二（数组：字面量、下标读写、`lowerPlace` 递归、`.len()`）与
 > 之三（引用调整：`adjustmentOf` 执行、引用比较逐层解引用）已通过 `llvm-as`（2026-12-09）；
 > Phase 5 之一（Box：`Box::new`、深拷贝 `Box::clone`、嵌套解引用）已通过 `llvm-as`（2026-12-09）；
-> Phase 5 之二（Vec：命名类型、`new`/`len`/`is_empty`、下标读写、单态化 `push`/`remove`、UFCS）已通过 `llvm-as`（2026-12-10）；
+> Phase 5 之三（derive：`Clone`/`PartialEq` 的生成函数、递归类型、Vec clone）已通过 `llvm-as`（2026-12-10）；
+> 官方 codegen 语料 **60/60** 全部通过。
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -851,6 +852,23 @@ DerivedClone ×4、CloneFallback ×1、Vec.clone ×1、结构体 `==`（derive P
 CloneFallback ×1、结构体 `==`（derive PartialEq）×1。
 
 下一步：derive（生成 `rx$S$__derive$clone` / `partial_eq` 函数），最后 Vec.clone。
+
+**Phase 5 之三（derive）：** 语义侧表里的派生计划不需要重新推导，IR 只负责按字段递归生成指令。
+`emitClone(type, dst, src)`：Copy 类型（标量/共享引用/数组/`derive(Copy)` struct）整块
+`load+store`；`Box<T>` 新 malloc + 递归；数组按长度展开；`Vec<T>` → `malloc(len*size)`，Copy
+元素 `memcpy`（零字节用 `icmp` 跳过，空 vec 的 data 是 null），否则运行时循环逐元素深拷贝。
+`emitEq(type, left, right)`：`Box`/引用比被指对象；数组逐元素 `and`；`Vec` 先比 len 再循环
+（`ok` 槽累加，无 phi）；标量 `icmp eq`；`!=` = 结果 `xor true`。**递归类型（`Node { next: Box<Node> }`）
+不能内联展开**——会无限展开，所以 struct 的 clone/eq 各生成一个命名函数
+`rx$Clone$S(ptr dst, ptr src)` / `rx$Eq$S(ptr a, ptr b) -> i1`，**先在 helpers 表里注册再生成函数体**，
+递归相遇时直接复用（同一个 `helpers` 表，与 Vec.push/remove 共用）。调用点：
+`MethodTarget.DerivedClone`（`x.clone()`）、`CallTarget.DerivedClone`（`S::clone(&x)`）→ 新槽 +
+`emitClone`；`MethodTarget.CloneFallback`（标量/数组/共享引用）→ 直接用 receiver 的 place 地址：
+标量 load、数组 `copyAggregate`（注意不能走 `selfArgument`，它会多 load 一层）；
+结构体 `==`/`!=` 在 `comparison()` 里不再报错，改走 `emitEq`。新测试 `derive/i1–i3`
+（Copy+eq+数组相等+UFCS clone、`Owned{Box<Pair>, Vec<i32>}` 深拷贝+结构相等、引用/数组/标量 clone），
+全套 75/75 PASS。官方 codegen **60/60 全过**（含 `copy-clone-and-equality`、`recursive-traits`、
+`comprehensive-owned-tree`、`trait-dispatch-and-reference-equality`）。
 
 ### Phase 6：全量语料与边界（M5）
 
