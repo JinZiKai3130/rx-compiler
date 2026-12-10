@@ -140,6 +140,13 @@ class IrBuilder(private val function: IrFunction) {
         return result
     }
 
+    /** `select i1 %c, T %a, T %b`：纯计算（两边都已求值）才能用；有副作用的值不行。 */
+    fun select(cond: IrValue, ifTrue: IrValue, ifFalse: IrValue, type: Type): IrTemp {
+        val result = temp(type)
+        emit(IrInstr("select", result = result, type = type, operands = listOf(cond, ifTrue, ifFalse)))
+        return result
+    }
+
     /** `zext i1 %v to i32`：bool 转整数专用；同宽整数之间不需要任何指令。 */
     fun zext(value: IrValue, from: Type, to: Type): IrTemp {
         val result = temp(to)
@@ -267,6 +274,7 @@ class IrPrinter {
             "load" -> "  ${result}load $type, ${operand(i.operands[0])}"
             "store" -> "  store $type ${bare(i.operands[0])}, ${operand(i.operands[1])}"
             "zext" -> "  ${result}zext $type ${bare(i.operands[0])} to ${i.attrs[0]}"
+            "select" -> "  ${result}select i1 ${bare(i.operands[0])}, ${operand(i.operands[1])}, ${operand(i.operands[2])}"
             "gep" -> "  ${result}getelementptr inbounds $type, ${i.operands.joinToString(", ") { operand(it) }}"
             "call" -> call(i)
             else -> "  $result${i.op}${attrs(i)} ${type?.let { "$it " } ?: ""}" +

@@ -8,7 +8,7 @@
 > Phase 4 之二（数组：字面量、下标读写、`lowerPlace` 递归、`.len()`）与
 > 之三（引用调整：`adjustmentOf` 执行、引用比较逐层解引用）已通过 `llvm-as`（2026-12-09）；
 > Phase 5 之一（Box：`Box::new`、深拷贝 `Box::clone`、嵌套解引用）已通过 `llvm-as`（2026-12-09）；
-> Phase 5 之二（Vec：命名类型、`new`/`len`/`is_empty`、下标读写）已通过 `llvm-as`（2026-12-09）；
+> Phase 5 之二（Vec：命名类型、`new`/`len`/`is_empty`、下标读写、单态化 `push`）已通过 `llvm-as`（2026-12-10）；
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -825,6 +825,20 @@ Vec 留给下一步。深拷贝后新旧盒子完全独立（新堆块、不 fre
 `icmp eq 0`。新测试 `dev/ir-tests/vec/f1–f4`（new+len/is_empty、`&mut Vec`/`&Vec` 下标读写、
 Vec 字段+sret 返回、嵌套 `Vec<Vec<i32>>` 命名），全套 65/65 PASS。官方 38/60，剩余 22 条中
 ~19 条只卡 `Vec.push`；下一步 Round 2：push（增长 + memcpy）、remove。
+
+**Phase 5 之二续（Vec.push）：** REIMU 的 libc 没有 Rx 专用函数，所以 push 不 declare 外部符号，
+而是**自己生成单态化辅助函数** `rx$Vec$<T>$push(ptr %v, T %x)`（聚合元素第二个参数是 `ptr`，
+每个元素类型一份，全模块共享）。主体：`len/cap` 一比 → `grow`/`store` 两块；`grow` 里
+`newCap = cap == 0 ? 4 : cap*2`（新 `IrBuilder.select`，纯计算安全）、`realloc(data, newCap*sizeOf(T))`
+（REIMU：`realloc(null,n)=malloc`，增长自动复制旧内容，不用手写 memcpy）、回写 data/cap；
+`store` 块**重新 load** data（增长分支可能刚换过）、`elemPtr(data, len)` 写入、`len+1`。
+调用点：`builtinMethod` 的 `push` 分支先 `selfArgument`（头部地址）再求值实参（聚合复制），
+发一条 `call void @rx$Vec$T$push(ptr %self, T %x)`。`RuntimeNames` 新增 `REALLOC`；模块始终
+`declare ptr @realloc(ptr, i32)`。新测试 `vec/g1–g3`（基本 push+跨增长边界、struct 元素、
+`&mut Vec` 参数里 push），全套 68/68 PASS。官方 codegen **38→48/60**；剩余 12 条：Vec.remove ×5、
+DerivedClone ×4、CloneFallback ×1、Vec.clone ×1、结构体 `==`（derive PartialEq）×1。
+
+下一步：derive（`DerivedClone` / `CloneFallback` / `partial_eq`）或 `Vec.remove`。
 
 ### Phase 6：全量语料与边界（M5）
 

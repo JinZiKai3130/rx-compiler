@@ -33,6 +33,7 @@ internal object RuntimeNames {
     const val PRINTF = "printf"
     const val SCANF = "scanf"
     const val MALLOC = "malloc"
+    const val REALLOC = "realloc"
     const val FREE = "free"
 
     /** 内建 I/O 使用的格式串。 */

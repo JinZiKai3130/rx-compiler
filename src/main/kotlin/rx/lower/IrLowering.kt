@@ -40,8 +40,18 @@ class IrLowering(private val model: SemanticModel) {
             listOf(IrParam("", I32Type)),
             isDefinition = false,
         )
+        // Vec.push 增长用：realloc(null, n) 等于 malloc；增长时自动复制旧内容。
+        module.declarations += IrFunction(
+            RuntimeNames.REALLOC,
+            PTR,
+            listOf(IrParam("", PTR), IrParam("", I32Type)),
+            isDefinition = false,
+        )
 
-        for (info in model.functions) module.definitions += ScalarLowering(model, info).lower()
+        // Vec 的 push 按元素类型单态化，生成一次、调用多处（名字 → 函数）。
+        val helpers = mutableMapOf<String, IrFunction>()
+        for (info in model.functions) module.definitions += ScalarLowering(model, info, helpers).lower()
+        module.definitions += helpers.values
         module.definitions += mainWrapper()
         return module
     }
@@ -116,6 +126,7 @@ class IrLowering(private val model: SemanticModel) {
 private class ScalarLowering(
     private val model: SemanticModel,
     private val info: FunctionInfo,
+    private val helpers: MutableMap<String, IrFunction>, // 单态化辅助函数（Vec.push），全模块共享
 ) {
     private val signature = info.signature!!
 
@@ -793,6 +804,14 @@ private class ScalarLowering(
                     IrIntConst(0),
                     listOf("eq"),
                 )
+                "push" -> {
+                    // push 的主体在单态化辅助函数里，调用点只发一条 call。
+                    val value = lowerChecked(expr.args[0]) ?: throw IrUnsupported("unit value in Vec::push")
+                    if (builder.current.terminator != null) return null
+                    val arg = if (isAggregate(vec.element)) copyAggregate(vec.element, value) else value
+                    builder.call(IrGlobalRef(vecPushHelper(vec, helpers).name), listOf(self, arg), UnitType)
+                    null
+                }
                 else -> throw IrUnsupported("Vec.${target.method} is not implemented yet")
             }
         }
@@ -815,6 +834,55 @@ private class ScalarLowering(
         )!!
         cloneInto(box.element, handle, heap)
         return heap
+    }
+
+    /**
+     * 生成单态化的 `rx$Vec$<T>$push(ptr %v, T %x)` 辅助函数（每个元素类型一份）。
+     * 调用点只发一条 call；函数体用 libc 的 realloc 增长：
+     *   len == cap 时 newCap = cap == 0 ? 4 : cap*2，realloc(data, newCap*sizeOf(T))；
+     * REIMU 里 realloc(null, n) = malloc(n)，增长时自动复制旧内容，所以不用手写 memcpy。
+     * 两个分支汇合后必须**重新 load** data（增长分支可能刚换过），len 两条路相同。
+     */
+    private fun vecPushHelper(vec: VecType, helpers: MutableMap<String, IrFunction>): IrFunction {
+        val name = "rx\$Vec\$${typeName(vec.element)}\$push"
+        helpers[name]?.let { return it }
+        val element = vec.element
+        val valueType = if (isAggregate(element)) PTR else element
+        val fn = IrFunction(name, null, listOf(IrParam("p0", PTR), IrParam("p1", valueType)))
+        val hb = IrBuilder(fn)
+        val header = IrParamRef("p0", PTR)
+        val value = IrParamRef("p1", valueType)
+        val dataPtr = hb.vecFieldPtr(vec, header, 0, PTR)
+        val lenPtr = hb.vecFieldPtr(vec, header, 1, I32Type)
+        val capPtr = hb.vecFieldPtr(vec, header, 2, I32Type)
+        val len = hb.load(I32Type, lenPtr)
+        val cap = hb.load(I32Type, capPtr)
+        val full = hb.binary("icmp", I32Type, len, cap, listOf("eq"))
+        val grow = hb.createBlock("grow")
+        val store = hb.createBlock("store")
+        hb.condBr(full, grow.label, store.label)
+
+        hb.switchTo(grow)
+        val empty = hb.binary("icmp", I32Type, cap, IrIntConst(0), listOf("eq"))
+        val doubled = hb.binary("mul", I32Type, cap, IrIntConst(2))
+        val newCap = hb.select(empty, IrIntConst(4), doubled, I32Type)
+        val bytes = hb.binary("mul", I32Type, newCap, IrIntConst(sizeOf(element)))
+        val oldData = hb.load(PTR, dataPtr)
+        val newData = hb.call(IrGlobalRef(RuntimeNames.REALLOC), listOf(oldData, bytes), PTR)!!
+        hb.store(PTR, newData, dataPtr)
+        hb.store(I32Type, newCap, capPtr)
+        hb.br(store.label)
+
+        hb.switchTo(store)
+        val data = hb.load(PTR, dataPtr)
+        val slot = hb.elemPtr(element, data, len)
+        if (isAggregate(element)) hb.store(element, hb.load(element, value), slot)
+        else hb.store(element, value, slot)
+        val newLen = hb.binary("add", I32Type, len, IrIntConst(1))
+        hb.store(I32Type, newLen, lenPtr)
+        hb.ret()
+        helpers[name] = fn
+        return fn
     }
 
     /**
