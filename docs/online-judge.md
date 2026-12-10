@@ -15,20 +15,20 @@
    它总是用自己信任的 REIMU 镜像。
 5. 只接受退出码 `0`（accept）或 `1`（reject）；崩溃、超时、其他退出码都算失败。
 
-当前实现了语义阶段，因此只能先提交 **Semantic** 套件（评测机显示 239 条）。
-IR / codegen / optimization 套件需要先实现对应阶段并填写 `config.mk` 的
-`IR` / `CODEGEN`。
+当前实现了语义和 IR 两个阶段：Semantic 套件（评测机显示 239 条）与 IR 套件（评测机
+用自身 clang-22 + REIMU 把 `program.ll` 编下去并校验 IO）；codegen / optimization 套件
+需要填写 `CODEGEN` / `RUN` 后才能提交。
 
 ## 仓库里为此做的改动
 
 | 文件 | 作用 |
 | --- | --- |
-| `dist/rxc.jar` + `dist/lib/` | **提交给评测机的预编译产物**。评测机直接 `java -cp` 运行它，不需要 Maven，也不会触发依赖准备。源文件改动后必须重新 `make dist` 并提交。 |
+| `dist/rxc.jar` + `dist/lib/` | **提交给评测机的预编译产物**。评测机直接 `java -cp` 运行它，不需要 Maven，也不会触发依赖准备。源文件改动后必须重新 `make dist` 并提交（无 Maven 的环境可用 `make dist-jar` 复用 `dist/lib/` 重打包 jar）。 |
 | `.rx-oj.toml` | `[dependencies] enabled = false`：告诉评测机跳过依赖准备。 |
-| `config.mk` | `BUILD` 只检查 `dist/` 和 `java` 是否存在并创建空 `{runtime}`；`SEMANTIC` 用 `dist/` 里的 jar 运行编译器。`IR` / `CODEGEN` 暂为空。 |
+| `config.mk` | `BUILD` 只检查 `dist/` 和 `java` 是否存在并创建空 `{runtime}`；`SEMANTIC` 与 `IR` 都用 `dist/` 里的 jar 运行编译器；`CODEGEN` / `RUN` 暂为空。 |
 | `pom.xml` | 本地用 Maven 构建 `dist/` 的工具链（Kotlin 2.1.0 + ANTLR runtime）；评测机不使用它。 |
 | `src/main/java/rx/gen/` | 已提交的 ANTLR 生成代码，Maven 构建时直接编译。 |
-| `compiler.mk` | 新增 `make dist`（构建并刷新 `dist/`）和 `make maven-parser`（修改 `grammar/` 后同步生成的 6 个 Java 文件）。 |
+| `compiler.mk` | 新增 `make dist`（构建并刷新 `dist/`）、`make dist-jar`（无 Maven 时从本地构建重打包 `dist/rxc.jar`）和 `make maven-parser`（修改 `grammar/` 后同步生成的 6 个 Java 文件）。 |
 | `build.gradle.kts` | IDE 模型改为直接使用已提交的生成代码，避免和 Gradle 自己生成的类重复。 |
 | `ExprChecker.kt` / `BodyChecker.kt` | 把“发散（diverges）”从类型中独立出来：`{ loop {}; 42 }` 类型是 i32 但会发散，外层无尾块因此得到 `!`。 |
 

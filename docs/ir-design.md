@@ -10,6 +10,7 @@
 > Phase 5 之一（Box：`Box::new`、深拷贝 `Box::clone`、嵌套解引用）已通过 `llvm-as`（2026-12-09）；
 > Phase 5 之三（derive：`Clone`/`PartialEq` 的生成函数、递归类型、Vec clone）已通过 `llvm-as`（2026-12-10）；
 > 官方 codegen 语料 **60/60** 全部通过。
+> Phase 6（`scripts/check_ir.py`、`config.mk` 接入 IR、`make dist-jar`、边界补测）已完成（2026-12-10）。
 > 本地 runner 与共享布局 API 待补。
 >
 > 前置：AST 与 `SemanticModel`（Phase 0–9）已完成；语义语料 accept 69/69、reject 167/167；
@@ -881,6 +882,16 @@ CloneFallback ×1、结构体 `==`（derive PartialEq）×1。
 - 用 `llvm-as` / clang 做最终语法与验证；
 - `make dist` 刷新 `dist/`，确认评测机命令正常；
 - 提交评测机 IR suite。
+
+**当前进度（2026-12-10，Phase 6）：** 新增 `scripts/check_ir.py`（按 manifest 跑
+`--stage ir` + `llvm-as`，逐目录统计，支持 SUBSTR 过滤 / `-v`，`LLVM_AS` 可指定路径），
+官方 codegen 语料 **60/60** 通过；`config.mk` 接通
+`IR = java -cp 'dist/rxc.jar:dist/lib/*' rx.MainKt --stage ir {source} -o {output}`。
+边界补测 `dev/ir-tests/edge/`（`[i32; 0]` 零长数组、空 Vec 的 clone/eq），全套 77/77。
+本机无 Maven，新增 `make dist-jar`：从 `build/kotlin-classes` + `build/classes` 重打包
+`dist/rxc.jar`（复用 `dist/lib/`），已验证 dist jar 的 semantic + IR 两阶段可用；有 Maven 的
+机器仍用 `make dist`。本机没有 clang-22 / REIMU（`scripts/test.py` 的 `STAGE=ir` 需要先
+clang 再把 `.s` 交给 REIMU 执行 IO），端到端运行留待工具链就绪。
 
 可选后续：`--stage codegen`。如果课程还要求直接输出 `.s`，可以：
 

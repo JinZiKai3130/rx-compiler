@@ -19,7 +19,7 @@ GEN_DIR    := build/antlr-src
 JAVA_OUT   := build/classes
 KOTLIN_OUT := build/kotlin-classes
 
-.PHONY: compiler compiler-clean maven-parser dist
+.PHONY: compiler compiler-clean maven-parser dist dist-jar
 
 # Build the whole compiler and the ./scripts/rxc launcher.
 compiler: $(KOTLIN_OUT)/.built scripts/rxc
@@ -40,6 +40,17 @@ dist:
 	cp target/rxc.jar dist/
 	cp target/lib/*.jar dist/lib/
 	@echo "[compiler] dist ready; commit dist/ with your changes"
+
+# Fallback for machines without Maven: repack only dist/rxc.jar from the local
+# build outputs (`make compiler` first). dist/lib/ is reused unchanged.
+dist-jar:
+	@test -d $(KOTLIN_OUT) || { echo "run 'make compiler' first" >&2; exit 1; }
+	rm -rf build/dist-jar && mkdir -p build/dist-jar
+	cp -r $(KOTLIN_OUT)/. build/dist-jar/
+	cp -r $(JAVA_OUT)/. build/dist-jar/
+	rm -f build/dist-jar/.built
+	jar --create --file dist/rxc.jar -C build/dist-jar .
+	@echo "[compiler] dist/rxc.jar refreshed from local build (dist/lib reused)"
 
 # The online judge builds with Maven (pom.xml), which has no ANTLR tool and
 # therefore compiles the generated parser sources committed in
