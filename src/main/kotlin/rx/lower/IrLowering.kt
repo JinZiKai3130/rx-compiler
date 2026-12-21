@@ -671,8 +671,11 @@ private class ScalarLowering(
         }
     }
 
-    /** 有符号性只决定 opcode 的选择；bool 没有符号，按 true 走（i1 上两套等价）。 */
-    private fun signed(type: Type) = (type as? IntegerType)?.signed ?: true
+    /**
+     * 有符号性只决定 opcode 的选择。bool 必须按无符号比：
+     * i1 若按有符号解释，true(1) 是 -1，`false < true` 会算成 `0 < -1` = false。
+     */
+    private fun signed(type: Type) = (type as? IntegerType)?.signed ?: false
 
     private fun mask(value: IrValue, type: Type): IrValue =
         builder.binary("and", type, value, IrIntConst(31))
