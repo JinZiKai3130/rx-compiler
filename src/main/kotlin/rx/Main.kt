@@ -4,6 +4,7 @@ import org.antlr.v4.runtime.Token
 import rx.ast.AstBuilder
 import rx.ast.AstPrinter
 import rx.ast.CrateNode
+import rx.backend.Rv32Codegen
 import rx.frontend.ENTRY_RULES
 import rx.frontend.ParserDriver
 import rx.frontend.SyntaxDiagnostic
@@ -21,9 +22,9 @@ import java.io.IOException
 import kotlin.system.exitProcess
 
 private const val USAGE =
-    "usage: rxc [--stage lex|parse|semantic|ir] [--entry crate|item|expression|letStatement|typeRef]\n" +
+    "usage: rxc [--stage lex|parse|semantic|ir|codegen] [--entry crate|item|expression|letStatement|typeRef]\n" +
         "           [--dump-cst] [--dump-ast] [--tokens] [--verify-model]\n" +
-        "           [--dump-semantic] [--dump-bindings] [-o <output.ll>] <file.rx>"
+        "           [--dump-semantic] [--dump-bindings] [-o <output>] <file.rx>"
 
 /**
  * Rx compiler CLI.
@@ -84,15 +85,15 @@ fun main(args: Array<String>) {
         index++
     }
 
-    // --stage ir 和 --dump-semantic / --dump-bindings 一样，都需要完整 model。
-    val needsModel = stage == "semantic" || stage == "ir" || dumpSemantic || dumpBindings
+    // --stage ir / codegen 和 --dump-semantic / --dump-bindings 一样，都需要完整 model。
+    val needsModel = stage == "semantic" || stage == "ir" || stage == "codegen" || dumpSemantic || dumpBindings
 
-    if (stage != "lex" && stage != "parse" && stage != "semantic" && stage != "ir") usageError()
+    if (stage != "lex" && stage != "parse" && stage != "semantic" && stage != "ir" && stage != "codegen") usageError()
     if (entry !in ENTRY_RULES) usageError()
     if (stage == "lex" && (dumpAst || dumpCst || needsModel)) usageError()
     if (needsModel && entry != "crate") usageError()
-    if (verifyModel && stage != "semantic" && stage != "ir") usageError()
-    if (stage == "ir" && output == null) usageError()
+    if (verifyModel && stage != "semantic" && stage != "ir" && stage != "codegen") usageError()
+    if ((stage == "ir" || stage == "codegen") && output == null) usageError()
     if (files.size != 1) usageError()
 
     val file = files[0]
@@ -168,8 +169,9 @@ fun main(args: Array<String>) {
                     if (dumpBindings) print(dumper.dumpBindings())
                 }
 
-                if (stage == "ir") {
-                    val text = IrPrinter().print(IrLowering(model).lower())
+                if (stage == "ir" || stage == "codegen") {
+                    val module = IrLowering(model).lower()
+                    val text = if (stage == "ir") IrPrinter().print(module) else Rv32Codegen(model, module).emit()
                     try {
                         File(output!!).writeText(text)
                     } catch (e: IOException) {
@@ -178,7 +180,8 @@ fun main(args: Array<String>) {
                     }
                 }
             } catch (e: IrUnsupported) {
-                System.err.println("$file: error: [ir] ${e.message}")
+                val label = if (stage == "codegen") "codegen" else "ir"
+                System.err.println("$file: error: [$label] ${e.message}")
                 exitProcess(3)
             } catch (e: SemanticError) {
                 System.err.println(e.render(file))
