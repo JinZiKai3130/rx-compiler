@@ -12,5 +12,6 @@
     ],
     "java.diagnostic.filter": [
         "**/build/**"
-    ]
+    ],
+    "intellij.buildTool": "gradle"
 }

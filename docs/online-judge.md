@@ -26,7 +26,7 @@
 | `dist/rxc.jar` + `dist/lib/` | **提交给评测机的预编译产物**。评测机直接 `java -cp` 运行它，不需要 Maven，也不会触发依赖准备。源文件改动后必须重新 `make dist` 并提交（无 Maven 的环境可用 `make dist-jar` 复用 `dist/lib/` 重打包 jar）。 |
 | `.rx-oj.toml` | `[dependencies] enabled = false`：告诉评测机跳过依赖准备。 |
 | `config.mk` | `BUILD` 只检查 `dist/` 和 `java` 是否存在并创建空 `{runtime}`；`SEMANTIC` 与 `IR` 都用 `dist/` 里的 jar 运行编译器；`CODEGEN` / `RUN` 暂为空。 |
-| `pom.xml` | 本地用 Maven 构建 `dist/` 的工具链（Kotlin 2.1.0 + ANTLR runtime）；评测机不使用它。 |
+| `pom.xml` | 本地用 Maven 构建 `dist/` 的工具链（Kotlin 2.4.20 + ANTLR runtime）；评测机不使用它。 |
 | `src/main/java/rx/gen/` | 已提交的 ANTLR 生成代码，Maven 构建时直接编译。 |
 | `compiler.mk` | 新增 `make dist`（构建并刷新 `dist/`）、`make dist-jar`（无 Maven 时从本地构建重打包 `dist/rxc.jar`）和 `make maven-parser`（修改 `grammar/` 后同步生成的 6 个 Java 文件）。 |
 | `build.gradle.kts` | IDE 模型改为直接使用已提交的生成代码，避免和 Gradle 自己生成的类重复。 |

@@ -1,16 +1,14 @@
 // IDE-only Gradle project model.
 //
 // The actual compiler build is driven by `make` / `compiler.mk` and uses the
-// kotlinc on PATH. This file exists so that Kotlin language servers (fwcd.kotlin
-// / kotlin-language-server) get a proper multi-file project model instead of
-// falling back to their experimental standalone mode.
+// kotlinc on PATH. This file exists so that Kotlin language servers (the
+// JetBrains Kotlin extension / kotlin-lsp) get a proper multi-file project
+// model instead of falling back to standalone mode.
 //
-// Keep the Kotlin plugin at the version bundled by kotlin-language-server
-// 1.3.13 (Kotlin 2.1.0). A newer plugin would put newer-metadata stdlib jars on
-// the IDE classpath, which that server cannot read.
+// Kotlin 2.4.20 matches the kotlinc on PATH and the Maven build in pom.xml.
 
 plugins {
-    kotlin("jvm") version "2.1.0"
+    kotlin("jvm") version "2.4.20"
 }
 
 // The Make build owns build/ (build/classes, build/kotlin-classes, ...).
