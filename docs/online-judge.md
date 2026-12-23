@@ -15,9 +15,10 @@
    它总是用自己信任的 REIMU 镜像。
 5. 只接受退出码 `0`（accept）或 `1`（reject）；崩溃、超时、其他退出码都算失败。
 
-当前实现了语义和 IR 两个阶段：Semantic 套件（评测机显示 239 条）与 IR 套件（评测机
-用自身 clang-22 + REIMU 把 `program.ll` 编下去并校验 IO）；codegen / optimization 套件
-需要填写 `CODEGEN` / `RUN` 后才能提交。
+当前实现了语义、IR 和 codegen 三个阶段：Semantic 套件（评测机显示 239 条）、
+IR 套件（评测机用自身 clang-22 + REIMU 把 `program.ll` 编下去并校验 IO）与
+Codegen 套件（`--stage codegen` 产出 RV32IM 汇编，评测机用自身 REIMU 运行并校验 IO）。
+optimization 套件尚未接（需要优化后的 `CODEGEN` 输出）。`RUN` 由评测机忽略，可留空。
 
 ## 仓库里为此做的改动
 
@@ -25,7 +26,7 @@
 | --- | --- |
 | `dist/rxc.jar` + `dist/lib/` | **提交给评测机的预编译产物**。评测机直接 `java -cp` 运行它，不需要 Maven，也不会触发依赖准备。源文件改动后必须重新 `make dist` 并提交（无 Maven 的环境可用 `make dist-jar` 复用 `dist/lib/` 重打包 jar）。 |
 | `.rx-oj.toml` | `[dependencies] enabled = false`：告诉评测机跳过依赖准备。 |
-| `config.mk` | `BUILD` 只检查 `dist/` 和 `java` 是否存在并创建空 `{runtime}`；`SEMANTIC` 与 `IR` 都用 `dist/` 里的 jar 运行编译器；`CODEGEN` / `RUN` 暂为空。 |
+| `config.mk` | `BUILD` 只检查 `dist/` 和 `java` 是否存在并创建空 `{runtime}`；`SEMANTIC`、`IR` 与 `CODEGEN` 都用 `dist/` 里的 jar 运行编译器；`RUN` 留空（评测机忽略）。 |
 | `pom.xml` | 本地用 Maven 构建 `dist/` 的工具链（Kotlin 2.4.20 + ANTLR runtime）；评测机不使用它。 |
 | `src/main/java/rx/gen/` | 已提交的 ANTLR 生成代码，Maven 构建时直接编译。 |
 | `compiler.mk` | 新增 `make dist`（构建并刷新 `dist/`）、`make dist-jar`（无 Maven 时从本地构建重打包 `dist/rxc.jar`）和 `make maven-parser`（修改 `grammar/` 后同步生成的 6 个 Java 文件）。 |
@@ -50,6 +51,10 @@ echo $?   # 0 = accept, 1 = reject
 
 # 3. 本仓库的语义语料（走本地 make/kotlinc 构建）
 python3 scripts/check_semantic.py
+
+# 4. codegen 语料：rxc 产出 .s 并用 llvm-mc 校验 RV32IM 语法
+#    （找不到 llvm-mc 时用 LLVM_MC=/path/to/llvm-mc 指定）
+python3 scripts/check_codegen.py
 ```
 
 2026-11-10 实测：`dist/rxc.jar` 对评测机当前 testcase commit（`1abfeaef`，
@@ -74,7 +79,7 @@ python3 scripts/check_semantic.py
    - Repository：`https://github.com/<你的账号>/rx-compiler.git`
    - Git ref：提交 SHA（或 `main`）
    - Language：**Java**（不要用默认的 C / C++，也没有 Kotlin 选项）
-   - Suite：**Semantic**
+   - Suite：**Semantic**（同理可提交 **IR** / **Codegen** 套件，每次选一个）
 4. 提交后在 Run 页面查看 `BUILD` 日志和逐用例结果。选对 Java 时构建日志
    会直接进入 `BUILD`，不会出现 `Preparing maven dependencies…`。
 

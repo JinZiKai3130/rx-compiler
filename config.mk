@@ -19,12 +19,15 @@ BUILD = test -f dist/rxc.jar || { echo "dist/rxc.jar missing: run 'make dist' an
 # Required for semantic tests: exit 0 to accept {source}, 1 to reject it.
 SEMANTIC = java -cp 'dist/rxc.jar:dist/lib/*' rx.MainKt --stage semantic {source}
 
-# SEMANTIC (done) and IR (done) are wired; CODEGEN/RUN are still empty, so the
-# judge's codegen/optimization suites keep failing until a native backend lands.
+# SEMANTIC, IR and CODEGEN are wired; RUN is ignored by the judge (it always
+# runs the generated assembly with its own trusted REIMU), so it stays empty.
 #
 # IR suite: emit LLVM IR for an accepted {source}; the judge then compiles it
 # with its own clang-22 + REIMU (BUILD only validates java + dist/).
 IR = java -cp 'dist/rxc.jar:dist/lib/*' rx.MainKt --stage ir {source} -o {output}
-CODEGEN =
+
+# Codegen suite: emit RV32IM assembly ({output} = program.s); the judge runs it
+# with its own REIMU and checks IO.
+CODEGEN = java -cp 'dist/rxc.jar:dist/lib/*' rx.MainKt --stage codegen {source} -o {output}
 RUN =
 

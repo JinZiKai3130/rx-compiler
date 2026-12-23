@@ -1,8 +1,9 @@
 # Rx 编译器 Codegen 教学与实现路线图（RV32IM 汇编）
 
-> 状态（2026-12-21）：IR 阶段已完成（官方 codegen 语料 60/60 能产出合法 LLVM IR），
-> 语义阶段 239/239；本文是把同一个 `IrModule` 直接翻译成 RV32IM 汇编（`--stage codegen`）
-> 的参考材料，不是已经写好的实现。
+> 状态（2026-12-23）：Phase 0–7 已实现——`--stage codegen` 能把官方 codegen 语料
+> 全部 60 条 accepted 用例翻译成 RV32IM 汇编，并通过 `llvm-mc -triple=riscv32 -mattr=+m`
+> 语法检查；本地检查脚本为 `scripts/check_codegen.py`。IR 阶段 60/60、语义阶段 239/239。
+> 运行期 IO 对比还需要 REIMU（评测机走 Codegen 套件）。
 >
 > 怎么读这份文档：
 > 1. 先读第 0 节建立整体印象；
