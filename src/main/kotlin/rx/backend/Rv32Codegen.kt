@@ -1,26 +1,39 @@
 package rx.backend
 
+import rx.ast.BoolType
+import rx.ast.BoxType
+import rx.ast.IntegerType
+import rx.ast.RefType
+import rx.ast.Type
+import rx.ir.IrBoolConst
 import rx.ir.IrFunction
 import rx.ir.IrGlobalRef
 import rx.ir.IrInstr
 import rx.ir.IrIntConst
 import rx.ir.IrModule
+import rx.ir.IrNull
+import rx.ir.IrParamRef
 import rx.ir.IrRet
+import rx.ir.IrTemp
 import rx.ir.IrTerminator
+import rx.ir.IrUndef
 import rx.ir.IrUnsupported
+import rx.ir.IrValue
 import rx.semantic.SemanticModel
 
 /**
- * Phase 0 后端骨架：把 IrModule 翻成 RV32IM 汇编。
+ * RV32IM 后端。Phase 1：栈帧布局 + 标量存取 + 简单函数调用。
  *
- * 目前只支持最简单的程序（如 `fn main() {}`）：没有参数、没有 alloca、
- * 只有无参 void 的 call 和 ret 常量。其它构造先抛 IrUnsupported（退出码 3）。
+ * 所有值住栈上：每个参数、每条有结果的指令一个 4 字节私有槽；
+ * 每个 alloca 一块按类型大小算出的对象区。函数开头 sp 一次性减去 frameSize。
  */
 class Rv32Codegen(private val model: SemanticModel, private val module: IrModule) {
 
     private val w = AsmWriter()
+    private val layout = Layout(model)
 
     fun emit(): String {
+        emitGlobals()
         w.directive(".text")
         w.directive(".globl main")
         w.blank()
@@ -28,55 +41,203 @@ class Rv32Codegen(private val model: SemanticModel, private val module: IrModule
         return w.toString()
     }
 
-    private fun emitFunction(fn: IrFunction) {
-        if (fn.params.isNotEmpty()) throw IrUnsupported("function '${fn.name}': parameters are not implemented yet")
-        if (fn.entryAllocas.isNotEmpty()) throw IrUnsupported("function '${fn.name}': entryAllocas are not implemented yet")
+    private fun emitGlobals() {
+        if (module.globals.isEmpty()) return
+        w.directive(".rodata")
+        for (g in module.globals) {
+            w.label(g.name)
+            w.ins(".asciz \"${escape(g.value)}\"")
+        }
+        w.blank()
+    }
 
-        w.label(fn.name)
-        // 最小 prologue：RISC-V 要求 call 时 sp 是 16 的倍数，至少存 4 字节 ra，向上取整到 16。
-        w.ins("addi sp, sp, -16")
-        w.ins("sw ra, 0(sp)")
+    private fun escape(s: String): String = buildString {
+        for (c in s) when (c) {
+            '\\' -> append("\\\\")
+            '"' -> append("\\\"")
+            '\n' -> append("\\n")
+            else -> append(c)
+        }
+    }
+
+    /** 一个函数的栈帧布局（见 tutorial 3.2）。 */
+    private inner class Frame(val fn: IrFunction) {
+        val slots = HashMap<IrValue, Int>()               // IrTemp / IrParamRef → 4 字节槽
+        val allocaOffsets = LinkedHashMap<IrInstr, Int>() // alloca → 对象区偏移
+        val outArea: Int
+        val raOff: Int
+        val frameSize: Int
+
+        init {
+            val maxArgs = fn.blocks.flatMap { it.instructions }
+                .filter { it.op == "call" }
+                .maxOfOrNull { it.operands.size - 1 } ?: 0
+            outArea = 4 * maxOf(0, maxArgs - 8)
+            var cursor = outArea
+            raOff = cursor // 这里是ra
+            cursor += 4 // 这里的+4必然导致最小的align是16，就算是空函数也是16
+            for (p in fn.params) {
+                // 计算参数的个数，每个参数划分4
+                slots[IrParamRef(p.name, p.type)] = cursor
+                cursor += 4
+            }
+            for (instr in fn.entryAllocas + fn.blocks.flatMap { it.instructions }) {
+                // 对于其中的IrTemp和ptr等提供位置，为SSA等要求保驾护航
+                val result = instr.result ?: continue
+                slots[result] = cursor
+                cursor += 4
+            }
+            for (alloca in fn.entryAllocas) {
+                // function内部真实申请代码中需要的内存数据
+                val objType = alloca.type!!
+                cursor = alignUp(cursor, maxOf(4, layout.alignOf(objType)))
+                allocaOffsets[alloca] = cursor
+                cursor += layout.sizeOf(objType)
+            }
+            frameSize = alignUp(cursor, 16) // 每次向16对齐
+        }
+    }
+
+    private fun alignUp(value: Int, align: Int): Int = (value + align - 1) / align * align
+
+    private fun emitFunction(fn: IrFunction) {
+        val frame = Frame(fn)
+        w.label(fn.name) // 先写出函数的名字
+
+        // prologue：一次性划出整个栈帧。
+        if (frame.frameSize <= 2047) w.ins("addi sp, sp, -${frame.frameSize}")
+        else {
+            w.ins("li t6, ${frame.frameSize}")
+            w.ins("sub sp, sp, t6")
+        }
+        storeSlot("ra", frame.raOff) // ra存到所有slot之后，符合3.2中的栈帧布局
+        // 参数：前 8 个在 a0~a7，其余在调用者 outArea（我们的 frameSize(sp) 起）。
+        fn.params.forEachIndexed { i, p ->
+            val slot = frame.slots.getValue(IrParamRef(p.name, p.type))
+            if (i < 8) storeSlot("a$i", slot)
+            else {
+                loadSlot("t0", frame.frameSize + 4 * (i - 8)) // 找到对应的位置
+                storeSlot("t0", slot) // 写
+            }
+        }
+        // alloca：把对象区地址写进它自己的结果槽。
+        for (alloca in fn.entryAllocas) {
+            val off = frame.allocaOffsets.getValue(alloca)
+            if (off <= 2047) w.ins("addi t0, sp, $off")
+            else {
+                w.ins("li t0, $off")
+                w.ins("add t0, sp, t0")
+            }
+            storeSlot("t0", frame.slots.getValue(alloca.result!!))
+        }
         w.blank()
 
         for (block in fn.blocks) {
             // REIMU 没有局部标签，块标签必须带函数名前缀。
             w.label("${fn.name}\$cg\$${block.label}")
-            for (instr in block.instructions) emitInstr(instr)
-            emitTerminator(fn, block.terminator)
+            for (instr in block.instructions) emitInstr(frame, instr)
+            emitTerminator(frame, block.terminator)
         }
 
         w.label("${fn.name}\$cg\$epilogue")
-        w.ins("lw ra, 0(sp)")
-        w.ins("addi sp, sp, 16")
+        loadSlot("ra", frame.raOff)
+        // 函数结束了，直接释放栈帧的位置
+        if (frame.frameSize <= 2047) w.ins("addi sp, sp, ${frame.frameSize}")
+        else {
+            w.ins("li t6, ${frame.frameSize}")
+            w.ins("add sp, sp, t6")
+        }
         w.ins("ret")
         w.blank()
     }
 
-    private fun emitInstr(instr: IrInstr) {
+    private fun loadSlot(reg: String, off: Int) {
+        if (off <= 2047) w.ins("lw $reg, $off(sp)")
+        else {
+            w.ins("li t6, $off")
+            w.ins("add t6, sp, t6")
+            w.ins("lw $reg, 0(t6)")
+        }
+    }
+
+    private fun storeSlot(reg: String, off: Int) {
+        if (off <= 2047) w.ins("sw $reg, $off(sp)")
+        else {
+            w.ins("li t6, $off")
+            w.ins("add t6, sp, t6")
+            w.ins("sw $reg, 0(t6)")
+        }
+    }
+
+    private fun loadValue(frame: Frame, reg: String, value: IrValue) {
+        when (value) {
+            is IrTemp -> loadSlot(reg, frame.slots.getValue(value))
+            is IrParamRef -> loadSlot(reg, frame.slots.getValue(value))
+            is IrIntConst -> w.ins("li $reg, ${value.value}")
+            is IrBoolConst -> w.ins("li $reg, ${if (value.value) 1 else 0}")
+            is IrNull -> w.ins("li $reg, 0")
+            is IrGlobalRef -> w.ins("la $reg, ${value.name}")
+            is IrUndef -> w.ins("li $reg, 0")
+        }
+    }
+
+    private fun storeResult(frame: Frame, instr: IrInstr, reg: String) {
+        val result = instr.result ?: return
+        storeSlot(reg, frame.slots.getValue(result))
+    }
+
+    private fun emitInstr(frame: Frame, instr: IrInstr) {
         when (instr.op) {
-            "call" -> {
-                val callee = instr.operands.firstOrNull() as? IrGlobalRef
-                    ?: throw IrUnsupported("call: unsupported callee")
-                if (instr.result != null) throw IrUnsupported("call: return values are not implemented yet")
-                if (instr.operands.size > 1) throw IrUnsupported("call: arguments are not implemented yet")
-                w.ins("call ${callee.name}")
+            "alloca" -> {} // prologue 已把对象地址写进结果槽
+            "load" -> {
+                requireScalar(instr, "load") // 先判断当前的内容是可以load的东西
+                loadValue(frame, "t0", instr.operands[0]) // 先拿出地址
+                w.ins(if (instr.type == BoolType) "lbu t2, 0(t0)" else "lw t2, 0(t0)") // 这里loadword
+                storeResult(frame, instr, "t2") // 把寄存器中的内容写回内存
             }
+            "store" -> {
+                requireScalar(instr, "store")
+                loadValue(frame, "t0", instr.operands[0]) // 被存储的值
+                loadValue(frame, "t1", instr.operands[1]) // 存储位置
+                w.ins(if (instr.type == BoolType) "sb t0, 0(t1)" else "sw t0, 0(t1)")
+            }
+            "zext" -> {
+                loadValue(frame, "t0", instr.operands[0])
+                storeResult(frame, instr, "t0")
+            }
+            "call" -> emitCall(frame, instr)
             else -> throw IrUnsupported("instruction '${instr.op}' is not implemented yet")
         }
     }
 
-    private fun emitTerminator(fn: IrFunction, term: IrTerminator?) {
+    private fun requireScalar(instr: IrInstr, what: String) { // 检查是否是标准的数据类型，可以用于load和store
+        val t: Type? = instr.type
+        val scalar = t is IntegerType || t == BoolType || t is RefType || t is BoxType
+        if (!scalar) throw IrUnsupported("$what of type '$t' is not implemented yet")
+    }
+
+    private fun emitCall(frame: Frame, instr: IrInstr) {
+        val callee = instr.operands.first() as IrGlobalRef
+        val args = instr.operands.drop(1)
+        // 第 9 个及以后的参数写到 outArea：0(sp), 4(sp), ...
+        for (i in 8 until args.size) {
+            loadValue(frame, "t0", args[i])
+            storeSlot("t0", 4 * (i - 8))
+        }
+        // 前 8 个参数放进 a0~a7，然后 call。
+        for (i in 0 until minOf(8, args.size)) loadValue(frame, "a$i", args[i])
+        w.ins("call ${callee.name}")
+        // 最后在a0处写一个返回值
+        if (instr.result != null) storeSlot("a0", frame.slots.getValue(instr.result))
+    }
+
+    private fun emitTerminator(frame: Frame, term: IrTerminator?) {
         when (term) {
             is IrRet -> {
-                when (val v = term.value) {
-                    null -> {}
-                    is IrIntConst -> w.ins("li a0, ${v.value}")
-                    else -> throw IrUnsupported("ret value ${v::class.simpleName} is not implemented yet")
-                }
-                // 不直接 ret：先跳统一出口，Phase 1 起出口处要恢复 ra/sp。
-                w.ins("j ${fn.name}\$cg\$epilogue")
+                term.value?.let { loadValue(frame, "a0", it) }
+                w.ins("j ${frame.fn.name}\$cg\$epilogue")
             }
-            null -> throw IrUnsupported("block without terminator in '${fn.name}'")
+            null -> throw IrUnsupported("block without terminator in '${frame.fn.name}'")
             else -> throw IrUnsupported("terminator ${term::class.simpleName} is not implemented yet")
         }
     }
