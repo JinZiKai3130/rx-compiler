@@ -22,7 +22,7 @@ import rx.ir.IrValue
 import rx.semantic.SemanticModel
 
 /**
- * RV32IM 后端。Phase 1：栈帧布局 + 标量存取 + 简单函数调用。
+ * RV32IM 后端。Phase 2：栈帧布局 + 标量存取/运算 + 简单函数调用。
  *
  * 所有值住栈上：每个参数、每条有结果的指令一个 4 字节私有槽；
  * 每个 alloca 一块按类型大小算出的对象区。函数开头 sp 一次性减去 frameSize。
@@ -67,6 +67,11 @@ class Rv32Codegen(private val model: SemanticModel, private val module: IrModule
         val outArea: Int
         val raOff: Int
         val frameSize: Int
+
+        private var labelCount = 0
+
+        /** 函数内唯一的临时标签（REIMU 没有局部标签，必须带函数名前缀）。 */
+        fun newLabel(hint: String): String = "${fn.name}\$cg\$$hint${labelCount++}"
 
         init {
             val maxArgs = fn.blocks.flatMap { it.instructions }
@@ -206,8 +211,91 @@ class Rv32Codegen(private val model: SemanticModel, private val module: IrModule
                 storeResult(frame, instr, "t0")
             }
             "call" -> emitCall(frame, instr)
-            else -> throw IrUnsupported("instruction '${instr.op}' is not implemented yet")
+            "icmp" -> emitIcmp(frame, instr)
+            "select" -> emitSelect(frame, instr)
+            else -> {
+                val asmOp = binaryAsmOp(instr.op)
+                    ?: throw IrUnsupported("instruction '${instr.op}' is not implemented yet")
+                emitBinary(frame, instr, asmOp)
+            }
         }
+    }
+
+    /** IR 二元运算 op → RV32 指令助记符；不是二元运算返回 null。 */
+    private fun binaryAsmOp(op: String): String? = when (op) {
+        "add" -> "add"
+        "sub" -> "sub"
+        "mul" -> "mul"
+        "sdiv" -> "div"
+        "udiv" -> "divu"
+        "srem" -> "rem"
+        "urem" -> "remu"
+        "and" -> "and"
+        "or" -> "or"
+        "xor" -> "xor"
+        "shl" -> "sll"
+        "lshr" -> "srl"
+        "ashr" -> "sra"
+        else -> null
+    }
+
+    private fun emitBinary(frame: Frame, instr: IrInstr, asmOp: String) {
+        loadValue(frame, "t0", instr.operands[0])
+        loadValue(frame, "t1", instr.operands[1])
+        w.ins("$asmOp t2, t0, t1")
+        storeResult(frame, instr, "t2")
+    }
+
+    /** icmp：attrs[0] 是条件（eq/ne/slt/ult/sle/ule/sgt/ugt/sge/uge）。 */
+    private fun emitIcmp(frame: Frame, instr: IrInstr) {
+        loadValue(frame, "t0", instr.operands[0])
+        loadValue(frame, "t1", instr.operands[1])
+        when (val cond = instr.attrs[0]) {
+            "eq" -> {
+                w.ins("xor t2, t0, t1")
+                w.ins("seqz t2, t2")
+            }
+            "ne" -> {
+                w.ins("xor t2, t0, t1")
+                w.ins("snez t2, t2")
+            }
+            "slt" -> w.ins("slt t2, t0, t1")
+            "ult" -> w.ins("sltu t2, t0, t1")
+            "sgt" -> w.ins("slt t2, t1, t0")
+            "ugt" -> w.ins("sltu t2, t1, t0")
+            "sle" -> {
+                w.ins("slt t2, t1, t0")
+                w.ins("xori t2, t2, 1")
+            }
+            "ule" -> {
+                w.ins("sltu t2, t1, t0")
+                w.ins("xori t2, t2, 1")
+            }
+            "sge" -> {
+                w.ins("slt t2, t0, t1")
+                w.ins("xori t2, t2, 1")
+            }
+            "uge" -> {
+                w.ins("sltu t2, t0, t1")
+                w.ins("xori t2, t2, 1")
+            }
+            else -> throw IrUnsupported("icmp condition '$cond' is not implemented yet")
+        }
+        storeResult(frame, instr, "t2")
+    }
+
+    /** select cond, a, b：cond 非 0 取 a，否则取 b（内部两个标签分支）。 */
+    private fun emitSelect(frame: Frame, instr: IrInstr) {
+        val trueLabel = frame.newLabel("select_true")
+        val endLabel = frame.newLabel("select_end")
+        loadValue(frame, "t0", instr.operands[0])
+        w.ins("bnez t0, $trueLabel")
+        loadValue(frame, "t2", instr.operands[2]) // 假分支：b
+        w.ins("j $endLabel")
+        w.label(trueLabel)
+        loadValue(frame, "t2", instr.operands[1]) // 真分支：a
+        w.label(endLabel)
+        storeResult(frame, instr, "t2")
     }
 
     private fun requireScalar(instr: IrInstr, what: String) { // 检查是否是标准的数据类型，可以用于load和store
