@@ -29,5 +29,6 @@ IR = java -cp 'dist/rxc.jar:dist/lib/*' rx.MainKt --stage ir {source} -o {output
 # Codegen suite: emit RV32IM assembly ({output} = program.s); the judge runs it
 # with its own REIMU and checks IO.
 CODEGEN = java -cp 'dist/rxc.jar:dist/lib/*' rx.MainKt --stage codegen {source} -o {output}
-RUN =
+# Local only (the judge ignores RUN): --stack=1M is needed by comprehensive-large-frame.
+RUN = xmake run -P vendor/REIMU reimu -f {output},{runtime} -o {stdout} -p {profile} --stack=1M 1>&2
 
