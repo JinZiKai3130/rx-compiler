@@ -6,6 +6,8 @@ import rx.ast.IntegerType
 import rx.ast.RefType
 import rx.ast.Type
 import rx.ir.IrBoolConst
+import rx.ir.IrBr
+import rx.ir.IrCondBr
 import rx.ir.IrFunction
 import rx.ir.IrGlobalRef
 import rx.ir.IrInstr
@@ -17,6 +19,7 @@ import rx.ir.IrRet
 import rx.ir.IrTemp
 import rx.ir.IrTerminator
 import rx.ir.IrUndef
+import rx.ir.IrUnreachable
 import rx.ir.IrUnsupported
 import rx.ir.IrValue
 import rx.semantic.SemanticModel
@@ -72,6 +75,9 @@ class Rv32Codegen(private val model: SemanticModel, private val module: IrModule
 
         /** 函数内唯一的临时标签（REIMU 没有局部标签，必须带函数名前缀）。 */
         fun newLabel(hint: String): String = "${fn.name}\$cg\$$hint${labelCount++}"
+
+        /** IR 基本块标签对应的汇编标签（entry、then0、merge1 ......）。 */
+        fun blockLabel(name: String): String = "${fn.name}\$cg\$$name"
 
         init {
             val maxArgs = fn.blocks.flatMap { it.instructions }
@@ -139,12 +145,13 @@ class Rv32Codegen(private val model: SemanticModel, private val module: IrModule
 
         for (block in fn.blocks) {
             // REIMU 没有局部标签，块标签必须带函数名前缀。
-            w.label("${fn.name}\$cg\$${block.label}")
+            val label = frame.blockLabel(block.label)
+            w.label(label)
             for (instr in block.instructions) emitInstr(frame, instr)
-            emitTerminator(frame, block.terminator)
+            emitTerminator(frame, block.terminator, label)
         }
 
-        w.label("${fn.name}\$cg\$epilogue")
+        w.label(frame.blockLabel("epilogue"))
         loadSlot("ra", frame.raOff)
         // 函数结束了，直接释放栈帧的位置
         if (frame.frameSize <= 2047) w.ins("addi sp, sp, ${frame.frameSize}")
@@ -319,14 +326,25 @@ class Rv32Codegen(private val model: SemanticModel, private val module: IrModule
         if (instr.result != null) storeSlot("a0", frame.slots.getValue(instr.result))
     }
 
-    private fun emitTerminator(frame: Frame, term: IrTerminator?) {
+    /** 终结指令：br / condBr / ret / unreachable。if/while 已在 IR lowering 里拆成这些块。 */
+    private fun emitTerminator(frame: Frame, term: IrTerminator?, blockLabel: String) {
         when (term) {
             is IrRet -> {
                 term.value?.let { loadValue(frame, "a0", it) }
-                w.ins("j ${frame.fn.name}\$cg\$epilogue")
+                w.ins("j ${frame.blockLabel("epilogue")}")
             }
+            is IrBr -> w.ins("j ${frame.blockLabel(term.target)}")
+            is IrCondBr -> {
+                loadValue(frame, "t0", term.cond)
+                // 条件分支射程只有 ±4KiB：先跳到紧挨着的跳板（8 字节），再用 j 跳远目标。
+                val falseTramp = frame.newLabel("false")
+                w.ins("beqz t0, $falseTramp")
+                w.ins("j ${frame.blockLabel(term.ifTrue)}")
+                w.label(falseTramp)
+                w.ins("j ${frame.blockLabel(term.ifFalse)}")
+            }
+            is IrUnreachable -> w.ins("j $blockLabel") // 永远不会到：自旋，防止落进下一个块
             null -> throw IrUnsupported("block without terminator in '${frame.fn.name}'")
-            else -> throw IrUnsupported("terminator ${term::class.simpleName} is not implemented yet")
         }
     }
 }
