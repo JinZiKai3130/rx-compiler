@@ -24,6 +24,9 @@ class Layout(private val model: SemanticModel) {
         else -> 4
     }
 
+    /** 第 [index] 个字段的字节偏移（含 padding，必须查布局而不是自己加）。 */
+    fun fieldOffset(t: StructType, index: Int): Int = structLayout(t).fields[index].offset
+
     private fun structLayout(t: StructType): StructLayout =
         model.structs.first { it.symbol.name == t.name }.layout!!
 }

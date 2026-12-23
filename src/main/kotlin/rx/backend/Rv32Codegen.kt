@@ -1,10 +1,13 @@
 package rx.backend
 
+import rx.ast.ArrayType
 import rx.ast.BoolType
 import rx.ast.BoxType
 import rx.ast.IntegerType
 import rx.ast.RefType
+import rx.ast.StructType
 import rx.ast.Type
+import rx.ast.VecType
 import rx.ir.IrBoolConst
 import rx.ir.IrBr
 import rx.ir.IrCondBr
@@ -201,17 +204,35 @@ class Rv32Codegen(private val model: SemanticModel, private val module: IrModule
     private fun emitInstr(frame: Frame, instr: IrInstr) {
         when (instr.op) {
             "alloca" -> {} // prologue 已把对象地址写进结果槽
+            "gep" -> emitGep(frame, instr)
             "load" -> {
-                requireScalar(instr, "load") // 先判断当前的内容是可以load的东西
-                loadValue(frame, "t0", instr.operands[0]) // 先拿出地址
-                w.ins(if (instr.type == BoolType) "lbu t2, 0(t0)" else "lw t2, 0(t0)") // 这里loadword
-                storeResult(frame, instr, "t2") // 把寄存器中的内容写回内存
+                if (isAggregate(instr.type)) {
+                    // 聚合值用地址代表：load 只是把源地址抄进结果槽，不复制内容
+                    loadValue(frame, "t0", instr.operands[0])
+                    storeResult(frame, instr, "t0")
+                } else {
+                    requireScalar(instr, "load") // 先判断当前的内容是可以load的东西
+                    loadValue(frame, "t0", instr.operands[0]) // 先拿出地址
+                    w.ins(if (instr.type == BoolType) "lbu t2, 0(t0)" else "lw t2, 0(t0)") // 这里loadword
+                    storeResult(frame, instr, "t2") // 把寄存器中的内容写回内存
+                }
             }
             "store" -> {
-                requireScalar(instr, "store")
-                loadValue(frame, "t0", instr.operands[0]) // 被存储的值
-                loadValue(frame, "t1", instr.operands[1]) // 存储位置
-                w.ins(if (instr.type == BoolType) "sb t0, 0(t1)" else "sw t0, 0(t1)")
+                if (isAggregate(instr.type)) {
+                    // 聚合值整块拷贝：memcpy(a0=dst, a1=src, a2=size)；size=0 不能调（REIMU 会检查指针）
+                    val size = layout.sizeOf(instr.type!!)
+                    if (size > 0) {
+                        loadValue(frame, "a0", instr.operands[1]) // dst
+                        loadValue(frame, "a1", instr.operands[0]) // src（聚合临时值槽里就是地址）
+                        w.ins("li a2, $size")
+                        w.ins("call memcpy")
+                    }
+                } else {
+                    requireScalar(instr, "store")
+                    loadValue(frame, "t0", instr.operands[0]) // 被存储的值
+                    loadValue(frame, "t1", instr.operands[1]) // 存储位置
+                    w.ins(if (instr.type == BoolType) "sb t0, 0(t1)" else "sw t0, 0(t1)")
+                }
             }
             "zext" -> {
                 loadValue(frame, "t0", instr.operands[0])
@@ -303,6 +324,59 @@ class Rv32Codegen(private val model: SemanticModel, private val module: IrModule
         loadValue(frame, "t2", instr.operands[1]) // 真分支：a
         w.label(endLabel)
         storeResult(frame, instr, "t2")
+    }
+
+    private fun isAggregate(t: Type?): Boolean = t is StructType || t is ArrayType || t is VecType
+
+    /**
+     * gep 两种形态（tutorial 3.5）：
+     * - 3 操作数 [base, 0, index]：type 是容器（struct/数组/Vec），算字段或元素地址；
+     * - 2 操作数 [base, index]：type 是元素类型，按 sizeOf(type) 步进（堆上 Vec 元素）。
+     */
+    private fun emitGep(frame: Frame, instr: IrInstr) {
+        val container = instr.type!!
+        val threeOperands = instr.operands.size == 3
+        val index = if (threeOperands) instr.operands[2] else instr.operands[1]
+        loadValue(frame, "t0", instr.operands[0]) // base 地址
+
+        if (threeOperands && container is StructType) {
+            // 结构体字段：下标是常量，偏移必须查 Layout（字段间可能有 padding）
+            val fieldIndex = (index as? IrIntConst)?.value
+                ?: throw IrUnsupported("gep struct field index must be constant")
+            addOffset(layout.fieldOffset(container, fieldIndex))
+        } else {
+            val elementSize = when {
+                threeOperands && container is VecType -> 4 // data/len/cap 三个 4 字节字段
+                threeOperands && container is ArrayType -> layout.sizeOf(container.element)
+                !threeOperands -> layout.sizeOf(container)
+                else -> throw IrUnsupported("gep on '$container' is not implemented yet")
+            }
+            if (index is IrIntConst) {
+                addOffset(index.value * elementSize)
+            } else {
+                loadValue(frame, "t1", index)
+                if (elementSize == 1) {
+                    w.ins("add t0, t0, t1")
+                } else {
+                    w.ins("li t2, $elementSize")
+                    w.ins("mul t2, t1, t2")
+                    w.ins("add t0, t0, t2")
+                }
+            }
+        }
+        storeResult(frame, instr, "t0")
+    }
+
+    /** t0 += offset（常量偏移超 12 位立即数时用 li+add）。 */
+    private fun addOffset(offset: Int) {
+        when {
+            offset == 0 -> {}
+            offset <= 2047 -> w.ins("addi t0, t0, $offset")
+            else -> {
+                w.ins("li t2, $offset")
+                w.ins("add t0, t0, t2")
+            }
+        }
     }
 
     private fun requireScalar(instr: IrInstr, what: String) { // 检查是否是标准的数据类型，可以用于load和store
